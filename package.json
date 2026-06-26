@@ -1,0 +1,59 @@
+{
+  "name": "speakeasy",
+  "version": "0.1.0",
+  "description": "A macOS desktop shell for push-to-talk voice interactions.",
+  "private": true,
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build:native": "bash scripts/build-native.sh",
+    "build": "pnpm build:native && tsc --noEmit && electron-vite build",
+    "preview": "electron-vite preview",
+    "package": "pnpm build && electron-builder --dir",
+    "dist": "pnpm build && electron-builder"
+  },
+  "dependencies": {
+    "convex": "^1.42.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11"
+  },
+  "build": {
+    "appId": "com.speakeasy.desktop",
+    "productName": "Speakeasy",
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/native/SpeechTranscriber.app",
+        "to": "SpeechTranscriber.app"
+      }
+    ],
+    "directories": {
+      "buildResources": "build"
+    },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Speakeasy uses the microphone when you start a listening session.",
+        "NSHighResolutionCapable": true
+      }
+    }
+  }
+}
