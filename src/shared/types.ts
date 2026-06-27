@@ -24,6 +24,7 @@ export type TranscriptCleanupStatus =
 export type TranscriptCleanupEngine = 'openai'
 
 export type AuthStatus = 'loading' | 'signed-out' | 'authenticated' | 'error'
+export type AuthErrorCode = 'convex-user-not-provisioned'
 
 export interface AuthUser {
   id: string
@@ -56,6 +57,7 @@ export interface AppStateSnapshot {
   authStatus: AuthStatus
   authUser: AuthUser | null
   authError: string | null
+  authErrorCode: AuthErrorCode | null
   isListening: boolean
   shortcut: string
   shortcutRegistered: boolean
@@ -120,7 +122,7 @@ export interface SpeakeasyBridge {
   startListening: () => Promise<AppStateSnapshot>
   stopListening: () => Promise<AppStateSnapshot>
   cancelListening: () => Promise<AppStateSnapshot>
-  pasteCanceledRecording: () => Promise<AppStateSnapshot>
+  undoCanceledRecording: () => Promise<AppStateSnapshot>
   toggleListening: () => Promise<AppStateSnapshot>
   requestMicrophonePermission: () => Promise<AppStateSnapshot>
   updateTranscriptCleanupInstructions: (instructions: string) => Promise<AppStateSnapshot>

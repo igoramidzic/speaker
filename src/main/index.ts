@@ -29,17 +29,24 @@ import type {
 
 const DEFAULT_SHORTCUT = 'CommandOrControl+Shift+Space'
 const CANCEL_SHORTCUT = 'Esc'
-const OVERLAY_WIDTH = 126
-const OVERLAY_HEIGHT = 40
+const RECORDING_OVERLAY_WIDTH = 126
+const PROCESSING_OVERLAY_WIDTH = 52
+const CANCELED_OVERLAY_WIDTH = 286
+const OVERLAY_HEIGHT = 42
 const OVERLAY_BOTTOM_INSET = 36
+const PROCESSING_OVERLAY_BOTTOM_INSET = 14
 const BUILD_TIME_CONVEX_URL = import.meta.env.VITE_CONVEX_URL as string | undefined
 const BUILD_MODE = import.meta.env.MODE as string | undefined
 const MAX_TRANSCRIPT_HISTORY = 40
+const CANCELED_RECORDING_UNDO_TTL_MS = 8_000
 const OPENAI_REALTIME_LANGUAGE = 'en-US'
 const REALTIME_SECRET_EXPIRY_SKEW_MS = 30_000
 const REALTIME_SECRET_FALLBACK_TTL_MS = 60_000
 const DEV_ROUTE_LOAD_RETRIES = 20
 const DEV_ROUTE_LOAD_RETRY_DELAY_MS = 250
+const MISSING_CONVEX_USER_ERROR_CODE = 'convex-user-not-provisioned'
+const MISSING_CONVEX_USER_ERROR_MESSAGE =
+  'Signed in, but the Clerk webhook has not provisioned this user in Convex yet.'
 
 let settingsWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
@@ -55,6 +62,8 @@ let currentRecordingSessionId: string | null = null
 let recordingStopRequestedAtMs: number | null = null
 let speculativeCleanup: SpeculativeCleanupRun | null = null
 let pendingCanceledRecording: PendingCanceledRecording | null = null
+let canceledRecordingDismissTimer: NodeJS.Timeout | null = null
+let pasteTargetBundleIdentifier: string | null = null
 let cachedRealtimeTranscriptionSecret: CachedRealtimeTranscriptionSecret | null = null
 let realtimeTranscriptionSecretRequest: Promise<CachedRealtimeTranscriptionSecret> | null = null
 
@@ -62,6 +71,7 @@ const appState: AppStateSnapshot = {
   authStatus: 'loading',
   authUser: null,
   authError: null,
+  authErrorCode: null,
   isListening: false,
   shortcut: DEFAULT_SHORTCUT,
   shortcutRegistered: false,
@@ -166,12 +176,22 @@ interface TranscriptCleanupOptions {
 
 interface PendingCanceledRecording {
   transcript: string
+  historyEntryId: string | null
+  pasteTargetBundleIdentifier: string | null
   recordingStartedAt: string | null
   recordingStoppedAt: string
   recordingDurationMs: number
   recordingSizeBytes: number
   recordingMimeType: string | null
   recordingDataUrl: string | null
+}
+
+interface RecordingHistoryMetadata {
+  recordingStartedAt: string | null
+  recordingStoppedAt: string | null
+  recordingDurationMs: number
+  recordingSizeBytes: number
+  recordingMimeType: string | null
 }
 
 const DEFAULT_DICTIONARY_ENTRIES: DictionaryEntry[] = [
@@ -291,8 +311,44 @@ function baseWebPreferences(): Electron.BrowserWindowConstructorOptions['webPref
 }
 
 function clearPendingCanceledRecording(): void {
+  if (canceledRecordingDismissTimer) {
+    clearTimeout(canceledRecordingDismissTimer)
+    canceledRecordingDismissTimer = null
+  }
+
   pendingCanceledRecording = null
   appState.canceledRecordingAvailable = false
+
+  if (!appState.isListening) {
+    unregisterCancelShortcut()
+  }
+}
+
+function expirePendingCanceledRecording(): void {
+  if (!pendingCanceledRecording) {
+    return
+  }
+
+  clearPendingCanceledRecording()
+  currentTranscriptHistoryEntryId = null
+  pasteTargetBundleIdentifier = null
+
+  if (!appState.isListening && appState.transcriptCleanupStatus !== 'cleaning') {
+    hideOverlay()
+  }
+
+  broadcastState()
+}
+
+function scheduleCanceledRecordingDismiss(): void {
+  if (canceledRecordingDismissTimer) {
+    clearTimeout(canceledRecordingDismissTimer)
+  }
+
+  canceledRecordingDismissTimer = setTimeout(
+    expirePendingCanceledRecording,
+    CANCELED_RECORDING_UNDO_TTL_MS
+  )
 }
 
 function durationBetweenIsoMs(startedAt: string | null, stoppedAt: string): number {
@@ -314,6 +370,8 @@ function createPendingCanceledRecording(transcript: string): PendingCanceledReco
 
   return {
     transcript,
+    historyEntryId: null,
+    pasteTargetBundleIdentifier,
     recordingStartedAt: appState.recordingStartedAt,
     recordingStoppedAt,
     recordingDurationMs:
@@ -321,6 +379,16 @@ function createPendingCanceledRecording(transcript: string): PendingCanceledReco
     recordingSizeBytes: appState.recordingSizeBytes,
     recordingMimeType: appState.recordingMimeType,
     recordingDataUrl: appState.recordingDataUrl
+  }
+}
+
+function appStateRecordingMetadata(): RecordingHistoryMetadata {
+  return {
+    recordingStartedAt: appState.recordingStartedAt,
+    recordingStoppedAt: appState.recordingStoppedAt,
+    recordingDurationMs: appState.recordingDurationMs,
+    recordingSizeBytes: appState.recordingSizeBytes,
+    recordingMimeType: appState.recordingMimeType
   }
 }
 
@@ -352,7 +420,8 @@ function resetRecordingState(): void {
 
 function createTranscriptHistoryEntry(
   rawTranscript: string,
-  transcriptionFinalizationDurationMs: number | null
+  transcriptionFinalizationDurationMs: number | null,
+  recording: RecordingHistoryMetadata = appStateRecordingMetadata()
 ): string {
   const id = randomUUID()
   const entry: TranscriptHistoryEntry = {
@@ -368,11 +437,11 @@ function createTranscriptHistoryEntry(
     cleanupDurationMs: null,
     cleanupRequestDurationMs: null,
     transcriptionFinalizationDurationMs,
-    recordingStartedAt: appState.recordingStartedAt,
-    recordingStoppedAt: appState.recordingStoppedAt,
-    recordingDurationMs: appState.recordingDurationMs,
-    recordingSizeBytes: appState.recordingSizeBytes,
-    recordingMimeType: appState.recordingMimeType,
+    recordingStartedAt: recording.recordingStartedAt,
+    recordingStoppedAt: recording.recordingStoppedAt,
+    recordingDurationMs: recording.recordingDurationMs,
+    recordingSizeBytes: recording.recordingSizeBytes,
+    recordingMimeType: recording.recordingMimeType,
     createdAt: new Date().toISOString()
   }
 
@@ -511,13 +580,40 @@ function showSettingsWindow(): void {
   window.focus()
 }
 
+function overlaySize(): { width: number; height: number } {
+  if (appState.canceledRecordingAvailable) {
+    return { width: CANCELED_OVERLAY_WIDTH, height: OVERLAY_HEIGHT }
+  }
+
+  if (
+    appState.transcriptionStatus === 'transcribing' ||
+    appState.transcriptCleanupStatus === 'cleaning'
+  ) {
+    return { width: PROCESSING_OVERLAY_WIDTH, height: OVERLAY_HEIGHT }
+  }
+
+  return { width: RECORDING_OVERLAY_WIDTH, height: OVERLAY_HEIGHT }
+}
+
+function overlayBottomInset(): number {
+  if (
+    appState.transcriptionStatus === 'transcribing' ||
+    appState.transcriptCleanupStatus === 'cleaning'
+  ) {
+    return PROCESSING_OVERLAY_BOTTOM_INSET
+  }
+
+  return OVERLAY_BOTTOM_INSET
+}
+
 function bottomCenterOverlayBounds(): Electron.Rectangle {
   const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
   const { workArea } = display
-  const x = Math.round(workArea.x + workArea.width / 2 - OVERLAY_WIDTH / 2)
-  const y = Math.round(workArea.y + workArea.height - OVERLAY_HEIGHT - OVERLAY_BOTTOM_INSET)
+  const { width, height } = overlaySize()
+  const x = Math.round(workArea.x + workArea.width / 2 - width / 2)
+  const y = Math.round(workArea.y + workArea.height - height - overlayBottomInset())
 
-  return { x, y, width: OVERLAY_WIDTH, height: OVERLAY_HEIGHT }
+  return { x, y, width, height }
 }
 
 function setOverlayBounds(window: BrowserWindow, bounds: Electron.Rectangle): void {
@@ -526,8 +622,9 @@ function setOverlayBounds(window: BrowserWindow, bounds: Electron.Rectangle): vo
 
 function createOverlayWindow(): BrowserWindow {
   const window = new BrowserWindow({
-    width: OVERLAY_WIDTH,
+    width: RECORDING_OVERLAY_WIDTH,
     height: OVERLAY_HEIGHT,
+    type: 'panel',
     frame: false,
     resizable: false,
     movable: false,
@@ -545,6 +642,7 @@ function createOverlayWindow(): BrowserWindow {
     webPreferences: baseWebPreferences()
   })
 
+  window.setFocusable(false)
   window.setAlwaysOnTop(true, 'floating')
   window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   window.on('closed', () => {
@@ -578,6 +676,7 @@ function registerCancelShortcut(): void {
   cancelShortcutRegistered = globalShortcut.register(CANCEL_SHORTCUT, () => {
     if (appState.isListening) {
       void cancelLiveTranscriber({ offerUndo: true })
+      return
     }
   })
 }
@@ -593,6 +692,10 @@ function unregisterCancelShortcut(): void {
 
 function broadcastState(): AppStateSnapshot {
   const nextState = snapshot()
+
+  if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
+    positionOverlay(overlayWindow)
+  }
 
   for (const window of [settingsWindow, overlayWindow]) {
     if (window && !window.isDestroyed()) {
@@ -711,14 +814,23 @@ function resetAuthenticatedBackendState(): void {
   convexClient?.clearAuth()
   cachedRealtimeTranscriptionSecret = null
   realtimeTranscriptionSecretRequest = null
+  pasteTargetBundleIdentifier = null
   appState.authStatus = 'signed-out'
   appState.authUser = null
   appState.authError = null
+  appState.authErrorCode = null
   appState.transcriptHistory = []
 }
 
 function authErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Convex authentication failed.'
+}
+
+class MissingConvexUserError extends Error {
+  constructor() {
+    super(MISSING_CONVEX_USER_ERROR_MESSAGE)
+    this.name = 'MissingConvexUserError'
+  }
 }
 
 async function updateAuthToken(token: string | null): Promise<AppStateSnapshot> {
@@ -732,29 +844,42 @@ async function updateAuthToken(token: string | null): Promise<AppStateSnapshot> 
     return broadcastState()
   }
 
-  if (convexAuthToken === nextToken && appState.authStatus === 'authenticated') {
-    return snapshot()
-  }
-
+  const isRevalidatingAuthenticatedToken =
+    convexAuthToken === nextToken && appState.authStatus === 'authenticated'
   convexAuthToken = nextToken
-  appState.authStatus = 'loading'
-  appState.authError = null
-  broadcastState()
+
+  if (!isRevalidatingAuthenticatedToken) {
+    appState.authStatus = 'loading'
+    appState.authError = null
+    appState.authErrorCode = null
+    broadcastState()
+  }
 
   try {
     const client = getConvexClient()
     const user: AuthUser | null = await client.query(api.users.current, {})
     if (!user) {
-      throw new Error('Signed in, but the Clerk webhook has not provisioned this user in Convex yet.')
+      throw new MissingConvexUserError()
     }
 
     appState.authStatus = 'authenticated'
     appState.authUser = user
     appState.authError = null
-    await loadPersistedTranscriptHistory()
-    prefetchRealtimeTranscriptionSecret()
+    appState.authErrorCode = null
+    if (!isRevalidatingAuthenticatedToken) {
+      await loadPersistedTranscriptHistory()
+      prefetchRealtimeTranscriptionSecret()
+    }
   } catch (error) {
     const message = authErrorMessage(error)
+    const errorCode =
+      error instanceof MissingConvexUserError ? MISSING_CONVEX_USER_ERROR_CODE : null
+
+    if (isRevalidatingAuthenticatedToken && !errorCode) {
+      console.error(`Could not revalidate Convex user: ${message}`)
+      return snapshot()
+    }
+
     convexAuthToken = null
     convexClient?.clearAuth()
     cachedRealtimeTranscriptionSecret = null
@@ -762,6 +887,7 @@ async function updateAuthToken(token: string | null): Promise<AppStateSnapshot> 
     appState.authStatus = 'error'
     appState.authUser = null
     appState.authError = message
+    appState.authErrorCode = errorCode
     appState.transcriptHistory = []
     console.error(`Could not authenticate Convex client: ${message}`)
   }
@@ -1039,7 +1165,94 @@ function startSpeculativeTranscriptCleanup(sourceTranscript: string): void {
   }
 }
 
-async function pasteTextToFocusedApp(text: string): Promise<void> {
+function appleScriptString(value: string): string {
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+}
+
+async function runAppleScript(
+  script: string,
+  timeoutMessage: string,
+  timeoutMs = 5_000
+): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn('/usr/bin/osascript', ['-e', script], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let stdout = ''
+    let stderr = ''
+
+    const timeout = setTimeout(() => {
+      child.kill()
+      reject(new Error(timeoutMessage))
+    }, timeoutMs)
+
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk
+    })
+    child.on('error', (error) => {
+      clearTimeout(timeout)
+      reject(error)
+    })
+    child.on('close', (code) => {
+      clearTimeout(timeout)
+
+      if (code === 0) {
+        resolve(stdout.trim())
+        return
+      }
+
+      reject(new Error(stderr.trim() || `macOS script failed with code ${code}.`))
+    })
+  })
+}
+
+async function frontmostApplicationBundleIdentifier(): Promise<string | null> {
+  if (process.platform !== 'darwin') {
+    return null
+  }
+
+  try {
+    const bundleIdentifier = await runAppleScript(
+      'tell application "System Events" to get bundle identifier of first application process whose frontmost is true',
+      'Timed out while checking the focused app.',
+      750
+    )
+    return bundleIdentifier || null
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown focused app error.'
+    console.error(`Could not capture focused app: ${message}`)
+    return null
+  }
+}
+
+async function activateApplication(bundleIdentifier: string): Promise<void> {
+  await runAppleScript(
+    `tell application id ${appleScriptString(bundleIdentifier)} to activate`,
+    'Timed out while restoring the focused app.'
+  )
+  await delay(150)
+}
+
+function restorePasteTargetFocus(targetBundleIdentifier: string | null): void {
+  if (!targetBundleIdentifier || process.platform !== 'darwin') {
+    return
+  }
+
+  void activateApplication(targetBundleIdentifier).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : 'Unknown app activation error.'
+    console.error(`Could not restore paste target focus: ${message}`)
+  })
+}
+
+async function pasteTextToFocusedApp(
+  text: string,
+  targetBundleIdentifier: string | null
+): Promise<void> {
   if (!text.trim()) {
     return
   }
@@ -1048,6 +1261,10 @@ async function pasteTextToFocusedApp(text: string): Promise<void> {
 
   if (process.platform !== 'darwin') {
     return
+  }
+
+  if (targetBundleIdentifier) {
+    await activateApplication(targetBundleIdentifier)
   }
 
   await new Promise<void>((resolve, reject) => {
@@ -1085,7 +1302,7 @@ async function pasteTextToFocusedApp(text: string): Promise<void> {
 
 async function pasteCompletedTranscript(cleanedTranscript: string): Promise<void> {
   try {
-    await pasteTextToFocusedApp(cleanedTranscript)
+    await pasteTextToFocusedApp(cleanedTranscript, pasteTargetBundleIdentifier)
   } catch (error) {
     const detail = error instanceof Error ? error.message : 'macOS blocked the paste command.'
     appState.lastError = [
@@ -1181,9 +1398,18 @@ async function handleLiveTranscriptionEvent(
         createTranscriptHistoryEntry(appState.transcript, transcriptionFinalizationDurationMs())
       }
       unregisterCancelShortcut()
-      hideOverlay()
-      broadcastState()
-      void runTranscriptCleanup({ pasteOnComplete: true })
+      if (appState.transcript.trim()) {
+        showOverlay()
+        broadcastState()
+        void runTranscriptCleanup({ pasteOnComplete: true }).finally(() => {
+          if (!appState.isListening && !appState.canceledRecordingAvailable) {
+            hideOverlay()
+          }
+        })
+      } else {
+        hideOverlay()
+        broadcastState()
+      }
       break
     }
 
@@ -1357,10 +1583,16 @@ async function cancelLiveTranscriber({
   }
 
   if (offerUndo && transcriptCandidate) {
-    pendingCanceledRecording = createPendingCanceledRecording(transcriptCandidate)
+    const recording = createPendingCanceledRecording(transcriptCandidate)
+    recording.historyEntryId = createTranscriptHistoryEntry(recording.transcript, null, recording)
+    pendingCanceledRecording = recording
+    currentTranscriptHistoryEntryId = recording.historyEntryId
     appState.canceledRecordingAvailable = true
+    scheduleCanceledRecordingDismiss()
   } else {
     clearPendingCanceledRecording()
+    currentTranscriptHistoryEntryId = null
+    pasteTargetBundleIdentifier = null
   }
 
   unregisterCancelShortcut()
@@ -1396,16 +1628,10 @@ async function cancelLiveTranscriber({
   return broadcastState()
 }
 
-function pasteCanceledRecording(): AppStateSnapshot {
-  const recording = pendingCanceledRecording
-  clearPendingCanceledRecording()
-
-  if (!recording || !recording.transcript.trim()) {
-    hideOverlay()
-    return broadcastState()
-  }
-
-  currentTranscriptHistoryEntryId = null
+function restoreCanceledRecordingState(recording: PendingCanceledRecording): void {
+  currentTranscriptHistoryEntryId =
+    recording.historyEntryId ?? createTranscriptHistoryEntry(recording.transcript, null, recording)
+  pasteTargetBundleIdentifier = recording.pasteTargetBundleIdentifier
   currentRecordingSessionId = null
   recordingStopRequestedAtMs = null
   speculativeCleanup = null
@@ -1429,12 +1655,26 @@ function pasteCanceledRecording(): AppStateSnapshot {
   appState.transcriptCleanupEngine = null
   appState.transcriptCleanupCompletedAt = null
   appState.transcriptCleanupDurationMs = null
+}
 
-  createTranscriptHistoryEntry(recording.transcript, null)
-  hideOverlay()
-  const nextState = broadcastState()
-  void runTranscriptCleanup({ pasteOnComplete: true })
-  return nextState
+function undoCanceledRecording(): AppStateSnapshot {
+  const recording = pendingCanceledRecording
+  clearPendingCanceledRecording()
+
+  if (!recording || !recording.transcript.trim()) {
+    hideOverlay()
+    return broadcastState()
+  }
+
+  restoreCanceledRecordingState(recording)
+  restorePasteTargetFocus(recording.pasteTargetBundleIdentifier)
+  showOverlay()
+  void runTranscriptCleanup({ pasteOnComplete: true }).finally(() => {
+    if (!appState.isListening && !appState.canceledRecordingAvailable) {
+      hideOverlay()
+    }
+  })
+  return snapshot()
 }
 
 function updateTranscriptCleanup(payload: TranscriptCleanupUpdatePayload): AppStateSnapshot {
@@ -1614,8 +1854,11 @@ async function setListening(isListening: boolean): Promise<AppStateSnapshot> {
       return broadcastState()
     }
 
+    const nextPasteTargetBundleIdentifier = await frontmostApplicationBundleIdentifier()
+
     appState.lastError = null
     resetRecordingState()
+    pasteTargetBundleIdentifier = nextPasteTargetBundleIdentifier
     appState.isListening = true
     registerCancelShortcut()
     showOverlay()
@@ -1650,13 +1893,14 @@ async function setListening(isListening: boolean): Promise<AppStateSnapshot> {
     appState.transcriptionStatus = 'transcribing'
     startSpeculativeTranscriptCleanup(cleanupCandidate)
     appState.interimTranscript = ''
+    showOverlay()
   } else if (appState.transcriptionStatus === 'starting') {
     appState.transcriptionStatus = 'idle'
     appState.recordingStartedAt = null
+    hideOverlay()
   }
   await stopLiveTranscriber()
   const nextState = broadcastState()
-  hideOverlay()
   return nextState
 }
 
@@ -1720,7 +1964,7 @@ function registerIpc(): void {
   ipcMain.handle('listening:start', () => setListening(true))
   ipcMain.handle('listening:stop', () => setListening(false))
   ipcMain.handle('listening:cancel', () => cancelLiveTranscriber())
-  ipcMain.handle('listening:paste-canceled', () => pasteCanceledRecording())
+  ipcMain.handle('listening:undo-canceled', () => undoCanceledRecording())
   ipcMain.handle('listening:toggle', () => setListening(!appState.isListening))
   ipcMain.handle('permissions:request-microphone', async () => {
     appState.lastError = null
@@ -1770,6 +2014,10 @@ app.on('will-quit', () => {
 })
 
 app.on('activate', () => {
+  if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
+    return
+  }
+
   showSettingsWindow()
 })
 

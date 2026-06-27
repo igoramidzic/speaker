@@ -1,6 +1,6 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { ClerkProvider, SignIn, SignUp, UserButton, useAuth } from '@clerk/react'
+import { ClerkProvider, SignIn, UserButton, useAuth, useClerk } from '@clerk/react'
 import { CheckCircle2, Loader2, Mic, Undo2, XCircle } from 'lucide-react'
 import type { AppStateSnapshot, TranscriptHistoryEntry } from '../../shared/types'
 import './styles.css'
@@ -18,6 +18,7 @@ const fallbackState: AppStateSnapshot = {
   authStatus: 'loading',
   authUser: null,
   authError: null,
+  authErrorCode: null,
   isListening: false,
   shortcut: 'CommandOrControl+Shift+Space',
   shortcutRegistered: false,
@@ -69,7 +70,7 @@ function useAppState(): {
   requestMicrophonePermission: () => Promise<void>
   stopListening: () => Promise<void>
   cancelListening: () => Promise<void>
-  pasteCanceledRecording: () => Promise<void>
+  undoCanceledRecording: () => Promise<void>
   toggleListening: () => Promise<void>
 } {
   const [state, setState] = React.useState<AppStateSnapshot>(fallbackState)
@@ -90,8 +91,8 @@ function useAppState(): {
     setState(await window.speakeasy.cancelListening())
   }, [])
 
-  const pasteCanceledRecording = React.useCallback(async () => {
-    setState(await window.speakeasy.pasteCanceledRecording())
+  const undoCanceledRecording = React.useCallback(async () => {
+    setState(await window.speakeasy.undoCanceledRecording())
   }, [])
 
   const toggleListening = React.useCallback(async () => {
@@ -108,16 +109,34 @@ function useAppState(): {
     requestMicrophonePermission,
     stopListening,
     cancelListening,
-    pasteCanceledRecording,
+    undoCanceledRecording,
     toggleListening
   }
 }
 
 function MainProcessAuthSync(): null {
   const { getToken, isLoaded, isSignedIn, userId } = useAuth()
+  const { signOut } = useClerk()
 
   React.useEffect(() => {
     let cancelled = false
+    let signingOutMissingConvexUser = false
+
+    async function maybeSignOutMissingConvexUser(state: AppStateSnapshot): Promise<void> {
+      if (
+        state.authErrorCode !== 'convex-user-not-provisioned' ||
+        signingOutMissingConvexUser
+      ) {
+        return
+      }
+
+      signingOutMissingConvexUser = true
+      await signOut()
+
+      if (!cancelled) {
+        await window.speakeasy.updateAuthToken(null)
+      }
+    }
 
     async function syncAuthToken(forceRefreshToken: boolean): Promise<void> {
       if (!isLoaded) {
@@ -132,7 +151,8 @@ function MainProcessAuthSync(): null {
       const token = await getToken({ template: 'convex', skipCache: forceRefreshToken })
 
       if (!cancelled) {
-        await window.speakeasy.updateAuthToken(token)
+        const nextState = await window.speakeasy.updateAuthToken(token)
+        await maybeSignOutMissingConvexUser(nextState)
       }
     }
 
@@ -158,7 +178,7 @@ function MainProcessAuthSync(): null {
         window.clearInterval(interval)
       }
     }
-  }, [getToken, isLoaded, isSignedIn, userId])
+  }, [getToken, isLoaded, isSignedIn, signOut, userId])
 
   return null
 }
@@ -176,6 +196,10 @@ function liveTranscriptText(state: AppStateSnapshot): string {
 }
 
 function liveStatusText(state: AppStateSnapshot): string {
+  if (state.canceledRecordingAvailable) {
+    return 'Transcription cancelled'
+  }
+
   if (state.isListening && state.transcriptionStatus === 'starting') {
     return 'Starting'
   }
@@ -193,6 +217,13 @@ function liveStatusText(state: AppStateSnapshot): string {
   }
 
   return 'Ready'
+}
+
+function isProcessingTranscript(state: AppStateSnapshot): boolean {
+  return (
+    state.transcriptionStatus === 'transcribing' ||
+    state.transcriptCleanupStatus === 'cleaning'
+  )
 }
 
 function cleanupEngineLabel(entry: TranscriptHistoryEntry): string {
@@ -278,60 +309,11 @@ function MissingConfigurationScreen({
 }
 
 function AuthScreen(): JSX.Element {
-  const [mode, setMode] = React.useState<'sign-in' | 'sign-up'>('sign-in')
   const redirectUrl = window.location.href
 
   return (
-    <main className="auth-shell">
-      <section className="auth-copy" aria-label="Speakeasy">
-        <p className="eyebrow">Speakeasy</p>
-        <h1>{mode === 'sign-in' ? 'Sign in' : 'Create account'}</h1>
-      </section>
-      <section className="auth-panel" aria-label="Authentication">
-        <div className="auth-switch" role="tablist" aria-label="Authentication mode">
-          <button
-            className={mode === 'sign-in' ? 'active' : ''}
-            type="button"
-            role="tab"
-            aria-selected={mode === 'sign-in'}
-            onClick={() => setMode('sign-in')}
-          >
-            Sign in
-          </button>
-          <button
-            className={mode === 'sign-up' ? 'active' : ''}
-            type="button"
-            role="tab"
-            aria-selected={mode === 'sign-up'}
-            onClick={() => setMode('sign-up')}
-          >
-            Sign up
-          </button>
-        </div>
-
-        {mode === 'sign-in' ? (
-          <SignIn
-            appearance={{
-              variables: { colorPrimary: '#111316', borderRadius: '8px' },
-              elements: { cardBox: 'clerk-card-box', footer: 'clerk-footer' }
-            }}
-            fallbackRedirectUrl={redirectUrl}
-            forceRedirectUrl={redirectUrl}
-            oauthFlow="popup"
-            withSignUp={false}
-          />
-        ) : (
-          <SignUp
-            appearance={{
-              variables: { colorPrimary: '#111316', borderRadius: '8px' },
-              elements: { cardBox: 'clerk-card-box', footer: 'clerk-footer' }
-            }}
-            fallbackRedirectUrl={redirectUrl}
-            forceRedirectUrl={redirectUrl}
-            oauthFlow="popup"
-          />
-        )}
-      </section>
+    <main className="clerk-auth-root" aria-label="Authentication">
+      <SignIn fallbackRedirectUrl={redirectUrl} forceRedirectUrl={redirectUrl} oauthFlow="popup" />
     </main>
   )
 }
@@ -376,12 +358,26 @@ function SettingsRoute(): JSX.Element {
 }
 
 function MainWindow(): JSX.Element {
-  const { state, requestMicrophonePermission, toggleListening } = useAppState()
+  const {
+    state,
+    requestMicrophonePermission,
+    toggleListening,
+    undoCanceledRecording
+  } = useAppState()
   const liveText = liveTranscriptText(state)
   const transcriptHistory = state.transcriptHistory ?? []
+  const isProcessing = isProcessingTranscript(state)
   const microphoneBlocked =
     state.microphoneStatus === 'denied' || state.microphoneStatus === 'restricted'
   const canRequestMicrophone = state.microphoneStatus !== 'granted'
+  const liveCardClassName = [
+    'live-card',
+    state.isListening ? 'recording' : null,
+    isProcessing ? 'processing' : null,
+    state.canceledRecordingAvailable ? 'canceled' : null
+  ]
+    .filter(Boolean)
+    .join(' ')
 
   return (
     <main className="app-shell">
@@ -424,17 +420,35 @@ function MainWindow(): JSX.Element {
           </section>
         ) : null}
 
-        <section className={`live-card ${state.isListening ? 'recording' : ''}`}>
+        <section className={liveCardClassName}>
           <div className="live-card-header">
             <div className="status-cluster">
-              <span className={`status-dot ${state.isListening ? 'active' : ''}`} />
-              <span>{liveStatusText(state)}</span>
+              {isProcessing ? (
+                <Loader2 className="status-spinner" size={14} />
+              ) : (
+                <span className={`status-dot ${state.isListening ? 'active' : ''}`} />
+              )}
+              {isProcessing ? null : <span>{liveStatusText(state)}</span>}
             </div>
             <span className="shortcut-label">{state.shortcut}</span>
           </div>
-          <div className={liveText ? 'live-transcript' : 'live-empty'}>
-            {liveText || 'Start listening to see raw words here as you speak.'}
-          </div>
+          {state.canceledRecordingAvailable ? (
+            <div className="live-cancelled">
+              <span>Transcription cancelled</span>
+              <button
+                className="secondary"
+                type="button"
+                onClick={() => void undoCanceledRecording()}
+              >
+                <Undo2 size={16} />
+                <span>Undo</span>
+              </button>
+            </div>
+          ) : (
+            <div className={liveText ? 'live-transcript' : 'live-empty'}>
+              {liveText || 'Start listening to see raw words here as you speak.'}
+            </div>
+          )}
         </section>
 
         <section className="history-section" aria-label="Transcription history">
@@ -465,9 +479,7 @@ function MainWindow(): JSX.Element {
 
 function HistoryItem({ entry }: { entry: TranscriptHistoryEntry }): JSX.Element {
   const cleanedText =
-    entry.cleanupStatus === 'cleaning'
-      ? 'Cleaning transcript...'
-      : entry.cleanupError || entry.cleanedTranscript || 'Cleaned transcript pending.'
+    entry.cleanupError || entry.cleanedTranscript || 'Cleaned transcript pending.'
   const stepMetrics = [
     { label: 'Recording', value: formatDuration(entry.recordingDurationMs) },
     { label: 'Finalize', value: formatDuration(entry.transcriptionFinalizationDurationMs) },
@@ -491,7 +503,7 @@ function HistoryItem({ entry }: { entry: TranscriptHistoryEntry }): JSX.Element 
             ) : (
               <CheckCircle2 size={13} />
             )}
-            {cleanupEngineLabel(entry)}
+            {entry.cleanupStatus === 'cleaning' ? null : cleanupEngineLabel(entry)}
           </span>
         </div>
       </header>
@@ -512,7 +524,13 @@ function HistoryItem({ entry }: { entry: TranscriptHistoryEntry }): JSX.Element 
         </section>
         <section>
           <h3>Clean</h3>
-          <p>{cleanedText}</p>
+          {entry.cleanupStatus === 'cleaning' ? (
+            <p className="history-clean-loading" aria-label="Loading">
+              <Loader2 size={16} />
+            </p>
+          ) : (
+            <p>{cleanedText}</p>
+          )}
         </section>
       </div>
     </article>
@@ -520,9 +538,10 @@ function HistoryItem({ entry }: { entry: TranscriptHistoryEntry }): JSX.Element 
 }
 
 function OverlayWidget(): JSX.Element {
-  const { state, pasteCanceledRecording } = useAppState()
+  const { state, undoCanceledRecording } = useAppState()
   const isStarting = state.isListening && state.transcriptionStatus === 'starting'
   const isRecording = state.isListening && state.transcriptionStatus === 'recording'
+  const isProcessing = isProcessingTranscript(state)
   const audioLevel = isRecording ? state.audioLevel : 0
   const noiseGate = 0.06
   const displayLevel = audioLevel > noiseGate ? Math.min(1, (audioLevel - noiseGate) / 0.7) : 0
@@ -541,17 +560,35 @@ function OverlayWidget(): JSX.Element {
   if (state.canceledRecordingAvailable) {
     return (
       <main className="overlay-root" aria-label="Canceled recording">
-        <button
-          className="recording-pill undo-pill"
-          type="button"
-          aria-label="Paste canceled recording"
-          title="Paste canceled recording"
-          onClick={() => void pasteCanceledRecording()}
-        >
-          <Undo2 size={16} strokeWidth={2.4} />
-        </button>
+        <div className="overlay-card canceled-card">
+          <span className="overlay-card-label">Transcription cancelled</span>
+          <button
+            className="overlay-undo-button"
+            type="button"
+            aria-label="Undo cancelled transcription"
+            title="Undo"
+            onClick={() => void undoCanceledRecording()}
+          >
+            <Undo2 size={14} strokeWidth={2.4} />
+            <span>Undo</span>
+          </button>
+        </div>
       </main>
     )
+  }
+
+  if (isProcessing) {
+    return (
+      <main className="overlay-root" aria-label="Loading">
+        <div className="overlay-card processing-card" role="status" aria-label="Loading">
+          <Loader2 size={15} />
+        </div>
+      </main>
+    )
+  }
+
+  if (!isStarting && !isRecording) {
+    return <main className="overlay-root" aria-hidden="true" />
   }
 
   return (
