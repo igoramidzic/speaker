@@ -14,7 +14,7 @@ import {
 import { ConvexHttpClient } from 'convex/browser'
 import { type ChildProcess, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { api } from '../../convex/_generated/api'
@@ -24,7 +24,8 @@ import type {
   MicrophoneStatus,
   TranscriptCleanupEngine,
   TranscriptHistoryEntry,
-  TranscriptCleanupUpdatePayload
+  TranscriptCleanupUpdatePayload,
+  LaunchAtLoginStatus
 } from '../shared/types'
 
 const DEFAULT_SHORTCUT = 'CommandOrControl+Shift+Space'
@@ -98,6 +99,8 @@ const appState: AppStateSnapshot = {
   cloudCleanupConfigured: false,
   canceledRecordingAvailable: false,
   transcriptHistory: [],
+  launchAtLogin: false,
+  launchAtLoginStatus: 'unsupported',
   lastError: null,
   launchedAt: new Date().toISOString()
 }
@@ -201,17 +204,36 @@ const DEFAULT_DICTIONARY_ENTRIES: DictionaryEntry[] = [
 ]
 
 function createTrayImage(): Electron.NativeImage {
-  const svg = `
-    <svg width="18" height="18" viewBox="0 0 18 18" xmlns="http://www.w3.org/2000/svg">
-      <path fill="black" d="M9 2a2.6 2.6 0 0 0-2.6 2.6v4.1a2.6 2.6 0 1 0 5.2 0V4.6A2.6 2.6 0 0 0 9 2Z"/>
-      <path fill="black" d="M4.75 7.65a.75.75 0 0 1 1.5 0v1.1a2.75 2.75 0 1 0 5.5 0v-1.1a.75.75 0 0 1 1.5 0v1.1a4.25 4.25 0 0 1-3.5 4.18v1.32h1.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5h1.5v-1.32a4.25 4.25 0 0 1-3.5-4.18v-1.1Z"/>
-    </svg>
-  `
-  const image = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`
-  )
+  const image = nativeImage.createFromPath(assetPath('trayTemplate.png'))
+  if (image.isEmpty()) {
+    console.warn(`Could not load tray icon at ${assetPath('trayTemplate.png')}`)
+    return nativeImage.createFromPath(assetPath('icon.png')).resize({ width: 18, height: 18 })
+  }
+
   image.setTemplateImage(true)
   return image
+}
+
+function assetPath(filename: string): string {
+  if (app.isPackaged) {
+    return join(process.resourcesPath, filename)
+  }
+
+  const cwdPath = join(process.cwd(), 'build', filename)
+  return existsSync(cwdPath) ? cwdPath : join(app.getAppPath(), 'build', filename)
+}
+
+function setDockIcon(): void {
+  if (process.platform !== 'darwin') {
+    return
+  }
+
+  const image = nativeImage.createFromPath(assetPath('icon.png'))
+  if (!image.isEmpty()) {
+    app.dock.setIcon(image)
+  } else {
+    console.warn(`Could not load app icon at ${assetPath('icon.png')}`)
+  }
 }
 
 function readMicrophoneStatus(): MicrophoneStatus {
@@ -224,6 +246,7 @@ function readMicrophoneStatus(): MicrophoneStatus {
 
 function snapshot(): AppStateSnapshot {
   appState.microphoneStatus = readMicrophoneStatus()
+  refreshLaunchAtLoginState()
   appState.cloudCleanupConfigured = Boolean(convexDeploymentUrl()) && hasAuthenticatedBackend()
   appState.canceledRecordingAvailable = pendingCanceledRecording !== null
   return { ...appState }
@@ -235,6 +258,44 @@ function delay(milliseconds: number): Promise<void> {
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback
+}
+
+function loginItemStatus(status: string | undefined): LaunchAtLoginStatus {
+  if (
+    status === 'not-registered' ||
+    status === 'enabled' ||
+    status === 'requires-approval' ||
+    status === 'not-found'
+  ) {
+    return status
+  }
+
+  return 'unsupported'
+}
+
+function refreshLaunchAtLoginState(): Electron.LoginItemSettings | null {
+  if (process.platform !== 'darwin' || !app.isPackaged) {
+    appState.launchAtLogin = false
+    appState.launchAtLoginStatus = 'unsupported'
+    return null
+  }
+
+  const settings = app.getLoginItemSettings()
+  appState.launchAtLogin = settings.openAtLogin
+  appState.launchAtLoginStatus = loginItemStatus(settings.status)
+  return settings
+}
+
+function updateLaunchAtLogin(enabled: boolean): AppStateSnapshot {
+  if (process.platform === 'darwin' && app.isPackaged) {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      openAsHidden: true
+    })
+  }
+
+  refreshLaunchAtLoginState()
+  return broadcastState()
 }
 
 async function loadRendererFallback(
@@ -535,6 +596,7 @@ function createSettingsWindow(): BrowserWindow {
     minWidth: 760,
     minHeight: 560,
     title: 'Speakeasy',
+    icon: assetPath('icon.png'),
     backgroundColor: '#f6f7f8',
     show: false,
     titleBarStyle: 'hiddenInset',
@@ -1945,7 +2007,6 @@ function updateTrayMenu(): void {
 function createTray(): void {
   tray = new Tray(createTrayImage())
   tray.setToolTip('Speakeasy')
-  tray.on('click', showSettingsWindow)
   updateTrayMenu()
 }
 
@@ -1960,6 +2021,9 @@ function registerIpc(): void {
   ipcMain.handle('app:show-settings', () => {
     showSettingsWindow()
     return snapshot()
+  })
+  ipcMain.handle('app:update-launch-at-login', (_event, enabled: boolean) => {
+    return updateLaunchAtLogin(enabled)
   })
   ipcMain.handle('listening:start', () => setListening(true))
   ipcMain.handle('listening:stop', () => setListening(false))
@@ -1994,13 +2058,23 @@ function registerIpc(): void {
 
 app.whenReady().then(() => {
   app.setName('Speakeasy')
+  setDockIcon()
+  const loginItemSettings = refreshLaunchAtLoginState()
   appState.cloudCleanupConfigured = Boolean(convexDeploymentUrl())
   configurePermissions()
   registerIpc()
   createTray()
   createOverlayWindow()
   registerShortcut()
-  showSettingsWindow()
+  const settingsWindow = createSettingsWindow()
+  if (loginItemSettings?.wasOpenedAtLogin || loginItemSettings?.wasOpenedAsHidden) {
+    if (process.platform === 'darwin') {
+      app.dock?.hide()
+    }
+  } else {
+    settingsWindow.show()
+    settingsWindow.focus()
+  }
   broadcastState()
 })
 

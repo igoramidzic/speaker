@@ -12,6 +12,7 @@ const bridge: SpeakeasyBridge = {
   undoCanceledRecording: () => invokeState('listening:undo-canceled'),
   toggleListening: () => invokeState('listening:toggle'),
   requestMicrophonePermission: () => invokeState('permissions:request-microphone'),
+  updateLaunchAtLogin: (enabled) => ipcRenderer.invoke('app:update-launch-at-login', enabled),
   updateTranscriptCleanupInstructions: (instructions) =>
     ipcRenderer.invoke('cleanup:update-instructions', instructions),
   runTranscriptCleanup: () => ipcRenderer.invoke('cleanup:run'),

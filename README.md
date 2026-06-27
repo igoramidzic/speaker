@@ -22,7 +22,11 @@ pnpm exec convex dev
 pnpm dev
 pnpm build
 pnpm package
+pnpm dist:mac
 ```
+
+For release-oriented setup, signing/notarization, GitHub publishing, and
+startup behavior, see [docs/production.md](docs/production.md).
 
 ## Convex and OpenAI
 

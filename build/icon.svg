@@ -1,0 +1,28 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="background" x1="176" y1="116" x2="848" y2="908" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F9FBFF"/>
+      <stop offset="0.45" stop-color="#DCE9F8"/>
+      <stop offset="1" stop-color="#B7CCE4"/>
+    </linearGradient>
+    <linearGradient id="mic" x1="512" y1="214" x2="512" y2="625" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#17202B"/>
+      <stop offset="1" stop-color="#2B3440"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="266" y1="409" x2="758" y2="409" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2367D1"/>
+      <stop offset="1" stop-color="#13845F"/>
+    </linearGradient>
+    <filter id="shadow" x="72" y="80" width="880" height="900" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="34" stdDeviation="36" flood-color="#18202A" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" rx="232" fill="url(#background)"/>
+  <circle cx="512" cy="492" r="306" fill="#FFFFFF" fill-opacity="0.52"/>
+  <g filter="url(#shadow)">
+    <path d="M512 190C435.785 190 374 251.785 374 328V458C374 534.215 435.785 596 512 596C588.215 596 650 534.215 650 458V328C650 251.785 588.215 190 512 190Z" fill="url(#mic)"/>
+    <path d="M512 652C407.619 652 323 567.381 323 463V430C323 404.595 302.405 384 277 384C251.595 384 231 404.595 231 430V463C231 597.206 328.691 708.644 457 730.032V800H377C351.595 800 331 820.595 331 846C331 871.405 351.595 892 377 892H647C672.405 892 693 871.405 693 846C693 820.595 672.405 800 647 800H567V730.032C695.309 708.644 793 597.206 793 463V430C793 404.595 772.405 384 747 384C721.595 384 701 404.595 701 430V463C701 567.381 616.381 652 512 652Z" fill="#17202B"/>
+  </g>
+  <path d="M290 411H356L383 355L433 487L486 292L539 526L591 372L631 411H734" stroke="url(#wave)" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M416 322C416 272.295 456.295 232 506 232H518C567.705 232 608 272.295 608 322V348H416V322Z" fill="#FFFFFF" fill-opacity="0.1"/>
+</svg>

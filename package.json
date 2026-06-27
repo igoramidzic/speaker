@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "description": "A macOS desktop shell for push-to-talk voice interactions.",
   "private": true,
+  "packageManager": "pnpm@11.7.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
@@ -10,7 +14,9 @@
     "build": "pnpm build:native && tsc --noEmit && electron-vite build",
     "preview": "electron-vite preview",
     "package": "pnpm build && electron-builder --dir",
-    "dist": "pnpm build && electron-builder"
+    "dist": "pnpm build && electron-builder",
+    "dist:mac": "pnpm build && electron-builder --mac dmg zip",
+    "release:mac": "pnpm build && electron-builder --mac dmg zip --publish always"
   },
   "dependencies": {
     "@clerk/react": "^6.11.1",
@@ -34,6 +40,7 @@
   "build": {
     "appId": "com.speakeasy.desktop",
     "productName": "Speakeasy",
+    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
     "files": [
       "out/**/*",
       "package.json"
@@ -42,12 +49,25 @@
       {
         "from": "build/native/SpeechTranscriber.app",
         "to": "SpeechTranscriber.app"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "build/trayTemplate.png",
+        "to": "trayTemplate.png"
+      },
+      {
+        "from": "build/trayTemplate@2x.png",
+        "to": "trayTemplate@2x.png"
       }
     ],
     "directories": {
       "buildResources": "build"
     },
     "mac": {
+      "icon": "build/icon.icns",
       "category": "public.app-category.productivity",
       "hardenedRuntime": true,
       "entitlements": "build/entitlements.mac.plist",

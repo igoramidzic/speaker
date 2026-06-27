@@ -189,7 +189,8 @@ h2 {
 }
 
 .primary,
-.secondary {
+.secondary,
+.toggle-control {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -200,6 +201,25 @@ h2 {
   border-radius: 8px;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.toggle-control {
+  color: var(--ink);
+  background: var(--surface);
+  border-color: var(--line);
+  user-select: none;
+}
+
+.toggle-control input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--ink);
+}
+
+.toggle-control:has(input:disabled) {
+  color: var(--subtle);
+  cursor: not-allowed;
 }
 
 .primary {

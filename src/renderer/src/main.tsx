@@ -45,6 +45,8 @@ const fallbackState: AppStateSnapshot = {
   cloudCleanupConfigured: false,
   canceledRecordingAvailable: false,
   transcriptHistory: [],
+  launchAtLogin: false,
+  launchAtLoginStatus: 'unsupported',
   lastError: null,
   launchedAt: new Date().toISOString()
 }
@@ -72,6 +74,7 @@ function useAppState(): {
   cancelListening: () => Promise<void>
   undoCanceledRecording: () => Promise<void>
   toggleListening: () => Promise<void>
+  updateLaunchAtLogin: (enabled: boolean) => Promise<void>
 } {
   const [state, setState] = React.useState<AppStateSnapshot>(fallbackState)
 
@@ -99,6 +102,10 @@ function useAppState(): {
     setState(await window.speakeasy.toggleListening())
   }, [])
 
+  const updateLaunchAtLogin = React.useCallback(async (enabled: boolean) => {
+    setState(await window.speakeasy.updateLaunchAtLogin(enabled))
+  }, [])
+
   React.useEffect(() => {
     void refresh()
     return window.speakeasy.onStateChanged(setState)
@@ -110,7 +117,8 @@ function useAppState(): {
     stopListening,
     cancelListening,
     undoCanceledRecording,
-    toggleListening
+    toggleListening,
+    updateLaunchAtLogin
   }
 }
 
@@ -362,7 +370,8 @@ function MainWindow(): JSX.Element {
     state,
     requestMicrophonePermission,
     toggleListening,
-    undoCanceledRecording
+    undoCanceledRecording,
+    updateLaunchAtLogin
   } = useAppState()
   const liveText = liveTranscriptText(state)
   const transcriptHistory = state.transcriptHistory ?? []
@@ -370,6 +379,8 @@ function MainWindow(): JSX.Element {
   const microphoneBlocked =
     state.microphoneStatus === 'denied' || state.microphoneStatus === 'restricted'
   const canRequestMicrophone = state.microphoneStatus !== 'granted'
+  const launchAtLoginRequiresApproval = state.launchAtLoginStatus === 'requires-approval'
+  const launchAtLoginSupported = state.launchAtLoginStatus !== 'unsupported'
   const liveCardClassName = [
     'live-card',
     state.isListening ? 'recording' : null,
@@ -393,6 +404,15 @@ function MainWindow(): JSX.Element {
                 variables: { colorPrimary: '#111316', borderRadius: '8px' }
               }}
             />
+            <label className="toggle-control">
+              <input
+                type="checkbox"
+                checked={state.launchAtLogin}
+                disabled={!launchAtLoginSupported}
+                onChange={(event) => void updateLaunchAtLogin(event.currentTarget.checked)}
+              />
+              <span>Open at login</span>
+            </label>
             {canRequestMicrophone ? (
               <button className="secondary" onClick={() => void requestMicrophonePermission()}>
                 <Mic size={16} />
@@ -409,13 +429,18 @@ function MainWindow(): JSX.Element {
           </div>
         </header>
 
-        {state.lastError || state.transcriptionError || microphoneBlocked ? (
+        {state.lastError ||
+        state.transcriptionError ||
+        microphoneBlocked ||
+        launchAtLoginRequiresApproval ? (
           <section className="alert-row" role="alert">
             <XCircle size={18} />
             <span>
               {state.lastError ??
                 state.transcriptionError ??
-                'Microphone access is blocked in System Settings.'}
+                (microphoneBlocked
+                  ? 'Microphone access is blocked in System Settings.'
+                  : 'Open at login requires approval in System Settings.')}
             </span>
           </section>
         ) : null}
