@@ -1,7 +1,7 @@
 import { v } from 'convex/values'
 import { action, env } from './_generated/server'
 
-const MODEL = 'gpt-5.4-mini-2026-03-17'
+const MODEL = 'gpt-5.4-nano'
 const MAX_TRANSCRIPT_CHARACTERS = 30_000
 const MAX_INSTRUCTION_CHARACTERS = 2_000
 const MAX_CONTEXT_CHARACTERS = 1_000
@@ -216,7 +216,12 @@ export const cleanTranscript = action({
     ),
     context: v.optional(v.string())
   },
-  handler: async (_ctx, args) => {
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) {
+      throw new Error('Not authenticated')
+    }
+
     const transcript = args.transcript.trim()
     const instructions = args.instructions?.trim() ?? ''
     const dictionaryEntries = cleanedDictionaryEntries(args.dictionaryEntries ?? [])

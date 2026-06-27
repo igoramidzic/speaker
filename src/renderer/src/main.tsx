@@ -1,8 +1,12 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { CheckCircle2, Loader2, Mic, XCircle } from 'lucide-react'
+import { ClerkProvider, SignIn, SignUp, UserButton, useAuth } from '@clerk/react'
+import { CheckCircle2, Loader2, Mic, Undo2, XCircle } from 'lucide-react'
 import type { AppStateSnapshot, TranscriptHistoryEntry } from '../../shared/types'
 import './styles.css'
+
+const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined
+const convexUrl = import.meta.env.VITE_CONVEX_URL as string | undefined
 
 declare global {
   interface Window {
@@ -11,6 +15,9 @@ declare global {
 }
 
 const fallbackState: AppStateSnapshot = {
+  authStatus: 'loading',
+  authUser: null,
+  authError: null,
   isListening: false,
   shortcut: 'CommandOrControl+Shift+Space',
   shortcutRegistered: false,
@@ -33,7 +40,9 @@ const fallbackState: AppStateSnapshot = {
   transcriptCleanupSource: null,
   transcriptCleanupEngine: null,
   transcriptCleanupCompletedAt: null,
+  transcriptCleanupDurationMs: null,
   cloudCleanupConfigured: false,
+  canceledRecordingAvailable: false,
   transcriptHistory: [],
   lastError: null,
   launchedAt: new Date().toISOString()
@@ -58,6 +67,9 @@ function useRoute(): 'settings' | 'overlay' {
 function useAppState(): {
   state: AppStateSnapshot
   requestMicrophonePermission: () => Promise<void>
+  stopListening: () => Promise<void>
+  cancelListening: () => Promise<void>
+  pasteCanceledRecording: () => Promise<void>
   toggleListening: () => Promise<void>
 } {
   const [state, setState] = React.useState<AppStateSnapshot>(fallbackState)
@@ -70,6 +82,18 @@ function useAppState(): {
     setState(await window.speakeasy.requestMicrophonePermission())
   }, [])
 
+  const stopListening = React.useCallback(async () => {
+    setState(await window.speakeasy.stopListening())
+  }, [])
+
+  const cancelListening = React.useCallback(async () => {
+    setState(await window.speakeasy.cancelListening())
+  }, [])
+
+  const pasteCanceledRecording = React.useCallback(async () => {
+    setState(await window.speakeasy.pasteCanceledRecording())
+  }, [])
+
   const toggleListening = React.useCallback(async () => {
     setState(await window.speakeasy.toggleListening())
   }, [])
@@ -79,7 +103,64 @@ function useAppState(): {
     return window.speakeasy.onStateChanged(setState)
   }, [refresh])
 
-  return { state, requestMicrophonePermission, toggleListening }
+  return {
+    state,
+    requestMicrophonePermission,
+    stopListening,
+    cancelListening,
+    pasteCanceledRecording,
+    toggleListening
+  }
+}
+
+function MainProcessAuthSync(): null {
+  const { getToken, isLoaded, isSignedIn, userId } = useAuth()
+
+  React.useEffect(() => {
+    let cancelled = false
+
+    async function syncAuthToken(forceRefreshToken: boolean): Promise<void> {
+      if (!isLoaded) {
+        return
+      }
+
+      if (!isSignedIn) {
+        await window.speakeasy.updateAuthToken(null)
+        return
+      }
+
+      const token = await getToken({ template: 'convex', skipCache: forceRefreshToken })
+
+      if (!cancelled) {
+        await window.speakeasy.updateAuthToken(token)
+      }
+    }
+
+    void syncAuthToken(false).catch(() => {
+      if (!cancelled) {
+        void window.speakeasy.updateAuthToken(null)
+      }
+    })
+
+    const interval = isSignedIn
+      ? window.setInterval(() => {
+          void syncAuthToken(true).catch(() => {
+            if (!cancelled) {
+              void window.speakeasy.updateAuthToken(null)
+            }
+          })
+        }, 4 * 60 * 1000)
+      : null
+
+    return () => {
+      cancelled = true
+      if (interval !== null) {
+        window.clearInterval(interval)
+      }
+    }
+  }, [getToken, isLoaded, isSignedIn, userId])
+
+  return null
 }
 
 function liveTranscriptText(state: AppStateSnapshot): string {
@@ -95,6 +176,10 @@ function liveTranscriptText(state: AppStateSnapshot): string {
 }
 
 function liveStatusText(state: AppStateSnapshot): string {
+  if (state.isListening && state.transcriptionStatus === 'starting') {
+    return 'Starting'
+  }
+
   if (state.isListening) {
     return 'Listening'
   }
@@ -140,6 +225,156 @@ function formatHistoryTime(entry: TranscriptHistoryEntry): string {
   }).format(date)
 }
 
+function formatDuration(value: number | null | undefined): string {
+  if (value === null || value === undefined || value <= 0) {
+    return ''
+  }
+
+  if (value >= 1000) {
+    const seconds = value / 1000
+    return `${new Intl.NumberFormat(undefined, {
+      maximumFractionDigits: seconds < 10 ? 1 : 0
+    }).format(seconds)} s`
+  }
+
+  return `${new Intl.NumberFormat().format(Math.round(value))} ms`
+}
+
+function AuthLoadingScreen(): JSX.Element {
+  return (
+    <main className="auth-shell">
+      <section className="auth-copy" aria-label="Speakeasy">
+        <p className="eyebrow">Speakeasy</p>
+        <h1>Signing in</h1>
+      </section>
+      <section className="auth-panel" aria-label="Authentication loading">
+        <Loader2 size={24} />
+      </section>
+    </main>
+  )
+}
+
+function MissingConfigurationScreen({
+  missing
+}: {
+  missing: string[]
+}): JSX.Element {
+  return (
+    <main className="auth-shell">
+      <section className="auth-copy" aria-label="Speakeasy">
+        <p className="eyebrow">Speakeasy</p>
+        <h1>Auth setup required</h1>
+      </section>
+      <section className="auth-panel config-panel" aria-label="Missing configuration">
+        <h2>Missing environment</h2>
+        <ul>
+          {missing.map((name) => (
+            <li key={name}>{name}</li>
+          ))}
+        </ul>
+      </section>
+    </main>
+  )
+}
+
+function AuthScreen(): JSX.Element {
+  const [mode, setMode] = React.useState<'sign-in' | 'sign-up'>('sign-in')
+  const redirectUrl = window.location.href
+
+  return (
+    <main className="auth-shell">
+      <section className="auth-copy" aria-label="Speakeasy">
+        <p className="eyebrow">Speakeasy</p>
+        <h1>{mode === 'sign-in' ? 'Sign in' : 'Create account'}</h1>
+      </section>
+      <section className="auth-panel" aria-label="Authentication">
+        <div className="auth-switch" role="tablist" aria-label="Authentication mode">
+          <button
+            className={mode === 'sign-in' ? 'active' : ''}
+            type="button"
+            role="tab"
+            aria-selected={mode === 'sign-in'}
+            onClick={() => setMode('sign-in')}
+          >
+            Sign in
+          </button>
+          <button
+            className={mode === 'sign-up' ? 'active' : ''}
+            type="button"
+            role="tab"
+            aria-selected={mode === 'sign-up'}
+            onClick={() => setMode('sign-up')}
+          >
+            Sign up
+          </button>
+        </div>
+
+        {mode === 'sign-in' ? (
+          <SignIn
+            appearance={{
+              variables: { colorPrimary: '#111316', borderRadius: '8px' },
+              elements: { cardBox: 'clerk-card-box', footer: 'clerk-footer' }
+            }}
+            fallbackRedirectUrl={redirectUrl}
+            forceRedirectUrl={redirectUrl}
+            oauthFlow="popup"
+            withSignUp={false}
+          />
+        ) : (
+          <SignUp
+            appearance={{
+              variables: { colorPrimary: '#111316', borderRadius: '8px' },
+              elements: { cardBox: 'clerk-card-box', footer: 'clerk-footer' }
+            }}
+            fallbackRedirectUrl={redirectUrl}
+            forceRedirectUrl={redirectUrl}
+            oauthFlow="popup"
+          />
+        )}
+      </section>
+    </main>
+  )
+}
+
+function BackendAuthIssue(): JSX.Element {
+  const { state } = useAppState()
+
+  return (
+    <main className="auth-shell">
+      <section className="auth-copy" aria-label="Speakeasy">
+        <p className="eyebrow">Speakeasy</p>
+        <h1>Convex auth blocked</h1>
+      </section>
+      <section className="auth-panel config-panel" aria-label="Convex authentication issue">
+        <h2>Check Clerk Convex setup</h2>
+        <p>
+          {state.authError ??
+            'Clerk is signed in, but Convex has not accepted the session token yet.'}
+        </p>
+      </section>
+    </main>
+  )
+}
+
+function SettingsRoute(): JSX.Element {
+  const clerkAuth = useAuth()
+  const { state } = useAppState()
+
+  if (!clerkAuth.isLoaded || state.authStatus === 'loading') {
+    return <AuthLoadingScreen />
+  }
+
+  if (!clerkAuth.isSignedIn) {
+    return <AuthScreen />
+  }
+
+  if (state.authStatus !== 'authenticated') {
+    return <BackendAuthIssue />
+  }
+
+  return <MainWindow />
+}
+
 function MainWindow(): JSX.Element {
   const { state, requestMicrophonePermission, toggleListening } = useAppState()
   const liveText = liveTranscriptText(state)
@@ -157,6 +392,11 @@ function MainWindow(): JSX.Element {
             <h1>Live raw transcription</h1>
           </div>
           <div className="topbar-actions">
+            <UserButton
+              appearance={{
+                variables: { colorPrimary: '#111316', borderRadius: '8px' }
+              }}
+            />
             {canRequestMicrophone ? (
               <button className="secondary" onClick={() => void requestMicrophonePermission()}>
                 <Mic size={16} />
@@ -228,22 +468,43 @@ function HistoryItem({ entry }: { entry: TranscriptHistoryEntry }): JSX.Element 
     entry.cleanupStatus === 'cleaning'
       ? 'Cleaning transcript...'
       : entry.cleanupError || entry.cleanedTranscript || 'Cleaned transcript pending.'
+  const stepMetrics = [
+    { label: 'Recording', value: formatDuration(entry.recordingDurationMs) },
+    { label: 'Finalize', value: formatDuration(entry.transcriptionFinalizationDurationMs) },
+    { label: 'Cleanup API', value: formatDuration(entry.cleanupRequestDurationMs) },
+    { label: 'Stop to clean', value: formatDuration(entry.cleanupDurationMs) }
+  ].filter((metric) => metric.value)
 
   return (
     <article className="history-item">
       <header className="history-item-header">
         <span>{formatHistoryTime(entry)}</span>
-        <span className={`history-engine ${entry.cleanupStatus}`}>
-          {entry.cleanupStatus === 'cleaning' ? (
-            <Loader2 size={13} />
-          ) : entry.cleanupStatus === 'error' ? (
-            <XCircle size={13} />
-          ) : (
-            <CheckCircle2 size={13} />
-          )}
-          {cleanupEngineLabel(entry)}
-        </span>
+        <div className="history-meta">
+          {entry.cleanupModel ? (
+            <span className="history-model">{entry.cleanupModel}</span>
+          ) : null}
+          <span className={`history-engine ${entry.cleanupStatus}`}>
+            {entry.cleanupStatus === 'cleaning' ? (
+              <Loader2 size={13} />
+            ) : entry.cleanupStatus === 'error' ? (
+              <XCircle size={13} />
+            ) : (
+              <CheckCircle2 size={13} />
+            )}
+            {cleanupEngineLabel(entry)}
+          </span>
+        </div>
       </header>
+      {stepMetrics.length > 0 ? (
+        <dl className="history-steps">
+          {stepMetrics.map((metric) => (
+            <div key={metric.label}>
+              <dt>{metric.label}</dt>
+              <dd>{metric.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
       <div className="history-columns">
         <section>
           <h3>Raw</h3>
@@ -259,24 +520,58 @@ function HistoryItem({ entry }: { entry: TranscriptHistoryEntry }): JSX.Element 
 }
 
 function OverlayWidget(): JSX.Element {
-  const { state } = useAppState()
-  const audioLevel = state.isListening ? state.audioLevel : 0
-  const meterScale = 0.85 + audioLevel * 0.35
+  const { state, pasteCanceledRecording } = useAppState()
+  const isStarting = state.isListening && state.transcriptionStatus === 'starting'
+  const isRecording = state.isListening && state.transcriptionStatus === 'recording'
+  const audioLevel = isRecording ? state.audioLevel : 0
+  const noiseGate = 0.06
+  const displayLevel = audioLevel > noiseGate ? Math.min(1, (audioLevel - noiseGate) / 0.7) : 0
+  const idleBarHeight = 8
+  const activeLevels = [0.24, 0.5, 0.36, 0.68, 0.44, 0.74, 0.4, 0.62]
+  const statusLabel = isStarting ? 'Starting' : 'REC'
+  const pillClassName = [
+    'recording-pill',
+    isStarting ? 'starting' : null,
+    isRecording ? 'recording' : null,
+    displayLevel > 0 ? 'active' : null
+  ]
+    .filter(Boolean)
+    .join(' ')
+
+  if (state.canceledRecordingAvailable) {
+    return (
+      <main className="overlay-root" aria-label="Canceled recording">
+        <button
+          className="recording-pill undo-pill"
+          type="button"
+          aria-label="Paste canceled recording"
+          title="Paste canceled recording"
+          onClick={() => void pasteCanceledRecording()}
+        >
+          <Undo2 size={16} strokeWidth={2.4} />
+        </button>
+      </main>
+    )
+  }
 
   return (
-    <main className="overlay-root" aria-label="Listening status">
-      <div className="pulse-field" style={{ '--meter-scale': meterScale } as React.CSSProperties}>
-        <div className="pulse-ring ring-one" />
-        <div className="pulse-ring ring-two" />
-        <div className="listen-core">
-          <Mic size={34} strokeWidth={2.2} />
-          <span>{state.isListening ? 'Listening' : 'Ready'}</span>
-        </div>
-        <div className="audio-bars" aria-hidden="true">
-          <i style={{ '--level': 0.42 + audioLevel } as React.CSSProperties} />
-          <i style={{ '--level': 0.64 + audioLevel * 0.8 } as React.CSSProperties} />
-          <i style={{ '--level': 0.5 + audioLevel * 1.1 } as React.CSSProperties} />
-          <i style={{ '--level': 0.76 + audioLevel * 0.6 } as React.CSSProperties} />
+    <main className="overlay-root" aria-label={isRecording ? 'Recording' : 'Starting microphone'}>
+      <div className={pillClassName}>
+        <span className="pill-status-dot" aria-hidden="true" />
+        <span className="pill-status-label">{statusLabel}</span>
+        <div className="pill-waveform" aria-hidden="true">
+          {activeLevels.map((activeLevel, index) => (
+            <i
+              key={`${activeLevel}-${index}`}
+              style={
+                {
+                  '--base-height': `${idleBarHeight}px`,
+                  '--active-height': `${5 + Math.min(1, activeLevel + displayLevel * (0.5 + (index % 4) * 0.18)) * 12}px`,
+                  '--delay': `${index * -46}ms`
+                } as React.CSSProperties
+              }
+            />
+          ))}
         </div>
       </div>
     </main>
@@ -284,7 +579,27 @@ function OverlayWidget(): JSX.Element {
 }
 
 function App(): JSX.Element {
-  return useRoute() === 'overlay' ? <OverlayWidget /> : <MainWindow />
+  const route = useRoute()
+
+  if (route === 'overlay') {
+    return <OverlayWidget />
+  }
+
+  const missing = [
+    clerkPublishableKey ? null : 'VITE_CLERK_PUBLISHABLE_KEY',
+    convexUrl ? null : 'VITE_CONVEX_URL'
+  ].filter((value): value is string => value !== null)
+
+  if (!clerkPublishableKey || !convexUrl) {
+    return <MissingConfigurationScreen missing={missing} />
+  }
+
+  return (
+    <ClerkProvider publishableKey={clerkPublishableKey}>
+      <MainProcessAuthSync />
+      <SettingsRoute />
+    </ClerkProvider>
+  )
 }
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(<App />)

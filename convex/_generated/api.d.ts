@@ -9,6 +9,10 @@
  */
 
 import type * as cleanup from "../cleanup.js";
+import type * as conversations from "../conversations.js";
+import type * as http from "../http.js";
+import type * as transcription from "../transcription.js";
+import type * as users from "../users.js";
 
 import type {
   ApiFromModules,
@@ -18,6 +22,10 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   cleanup: typeof cleanup;
+  conversations: typeof conversations;
+  http: typeof http;
+  transcription: typeof transcription;
+  users: typeof users;
 }>;
 
 /**

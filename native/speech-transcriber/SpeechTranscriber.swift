@@ -3,7 +3,7 @@ import Foundation
 
 enum TranscriberError: LocalizedError {
     case missingLiveArguments
-    case missingOpenAIAPIKey
+    case missingRealtimeClientSecret
     case microphoneDenied
     case realtimeConnectionFailed
     case liveFailed(String)
@@ -12,8 +12,8 @@ enum TranscriberError: LocalizedError {
         switch self {
         case .missingLiveArguments:
             return "Missing live transcription arguments."
-        case .missingOpenAIAPIKey:
-            return "OPENAI_API_KEY is not configured for realtime transcription."
+        case .missingRealtimeClientSecret:
+            return "Realtime transcription client secret is not configured."
         case .microphoneDenied:
             return "Microphone access is blocked in System Settings."
         case .realtimeConnectionFailed:
@@ -164,7 +164,11 @@ final class LiveState: @unchecked Sendable {
 }
 
 final class OpenAIRealtimeTranscriptionClient: @unchecked Sendable {
-    private static let sessionModel = "gpt-realtime-2"
+    private static let pcmSampleRate = 24_000
+    private static let pcmBytesPerFrame = MemoryLayout<Int16>.size
+    private static let minimumCommitAudioMs = 100
+    private static let minimumCommitAudioBytes = pcmSampleRate * pcmBytesPerFrame * minimumCommitAudioMs / 1000
+    private static let maxPendingAudioBytes = pcmSampleRate * pcmBytesPerFrame * 10
     private static let transcriptionModel = "gpt-realtime-whisper"
 
     private let webSocket: URLSessionWebSocketTask
@@ -172,14 +176,18 @@ final class OpenAIRealtimeTranscriptionClient: @unchecked Sendable {
     private let writer: EventWriter
     private let state: LiveState
     private var receiveTask: Task<Void, Never>?
+    private var audioStreamingEnabled = false
+    private var appendedAudioBytes = 0
+    private var pendingAudioChunks: [(audio: String, byteCount: Int)] = []
+    private var pendingAudioByteCount = 0
 
-    init(apiKey: String, writer: EventWriter, state: LiveState) throws {
-        guard let url = URL(string: "wss://api.openai.com/v1/realtime?model=\(Self.sessionModel)") else {
+    init(clientSecret: String, writer: EventWriter, state: LiveState) throws {
+        guard let url = URL(string: "wss://api.openai.com/v1/realtime?intent=transcription") else {
             throw TranscriberError.realtimeConnectionFailed
         }
 
         var request = URLRequest(url: url)
-        request.addValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.addValue("Bearer \(clientSecret)", forHTTPHeaderField: "Authorization")
 
         self.webSocket = URLSession(configuration: .ephemeral).webSocketTask(with: request)
         self.writer = writer
@@ -189,7 +197,7 @@ final class OpenAIRealtimeTranscriptionClient: @unchecked Sendable {
     func connect(languageCode: String) async {
         webSocket.resume()
         startReceiving()
-        sendQueuedEvent([
+        let sessionUpdate: [String: Any] = [
             "type": "session.update",
             "session": [
                 "type": "transcription",
@@ -207,8 +215,16 @@ final class OpenAIRealtimeTranscriptionClient: @unchecked Sendable {
                     ]
                 ]
             ]
-        ])
-        await flush()
+        ]
+
+        await withCheckedContinuation { continuation in
+            sendQueue.async {
+                self.sendEvent(sessionUpdate)
+                self.audioStreamingEnabled = true
+                self.drainPendingAudio()
+                continuation.resume()
+            }
+        }
     }
 
     func enqueueAudio(_ pcm16Data: Data) {
@@ -216,15 +232,35 @@ final class OpenAIRealtimeTranscriptionClient: @unchecked Sendable {
             return
         }
 
-        sendQueuedEvent([
-            "type": "input_audio_buffer.append",
-            "audio": pcm16Data.base64EncodedString()
-        ])
+        let audio = pcm16Data.base64EncodedString()
+        let byteCount = pcm16Data.count
+        sendQueue.async {
+            if self.audioStreamingEnabled {
+                self.sendAudioAppend(audio: audio, byteCount: byteCount)
+            } else {
+                self.pendingAudioChunks.append((audio: audio, byteCount: byteCount))
+                self.pendingAudioByteCount += byteCount
+                self.trimPendingAudioIfNeeded()
+            }
+        }
     }
 
-    func commitAudio() async {
-        sendQueuedEvent(["type": "input_audio_buffer.commit"])
-        await flush()
+    func commitAudioIfReady() async -> Bool {
+        await withCheckedContinuation { continuation in
+            sendQueue.async {
+                guard self.appendedAudioBytes > 0 else {
+                    continuation.resume(returning: false)
+                    return
+                }
+
+                if self.appendedAudioBytes < Self.minimumCommitAudioBytes {
+                    self.appendSilence(byteCount: Self.minimumCommitAudioBytes - self.appendedAudioBytes)
+                }
+
+                self.sendEvent(["type": "input_audio_buffer.commit"])
+                continuation.resume(returning: true)
+            }
+        }
     }
 
     func close() {
@@ -240,29 +276,62 @@ final class OpenAIRealtimeTranscriptionClient: @unchecked Sendable {
         }
     }
 
-    private func sendQueuedEvent(_ payload: [String: Any]) {
-        sendQueue.async {
-            do {
-                let data = try JSONSerialization.data(withJSONObject: payload)
-                guard let message = String(data: data, encoding: .utf8) else {
-                    throw TranscriberError.liveFailed("Could not encode OpenAI realtime event.")
-                }
+    private func sendAudioAppend(audio: String, byteCount: Int) {
+        appendedAudioBytes += byteCount
+        sendEvent([
+            "type": "input_audio_buffer.append",
+            "audio": audio
+        ])
+    }
 
-                let semaphore = DispatchSemaphore(value: 0)
-                self.webSocket.send(.string(message)) { error in
-                    if let error {
-                        let message = error.localizedDescription
-                        self.state.setError(message)
-                        self.writer.emit(LiveEvent(type: "error", error: message))
-                    }
-                    semaphore.signal()
-                }
-                semaphore.wait()
-            } catch {
-                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                self.state.setError(message)
-                self.writer.emit(LiveEvent(type: "error", error: message))
+    private func appendSilence(byteCount: Int) {
+        guard byteCount > 0 else {
+            return
+        }
+
+        sendAudioAppend(
+            audio: Data(repeating: 0, count: byteCount).base64EncodedString(),
+            byteCount: byteCount
+        )
+    }
+
+    private func drainPendingAudio() {
+        for chunk in pendingAudioChunks {
+            sendAudioAppend(audio: chunk.audio, byteCount: chunk.byteCount)
+        }
+
+        pendingAudioChunks.removeAll(keepingCapacity: true)
+        pendingAudioByteCount = 0
+    }
+
+    private func trimPendingAudioIfNeeded() {
+        while pendingAudioByteCount > Self.maxPendingAudioBytes, !pendingAudioChunks.isEmpty {
+            let removed = pendingAudioChunks.removeFirst()
+            pendingAudioByteCount -= removed.byteCount
+        }
+    }
+
+    private func sendEvent(_ payload: [String: Any]) {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            guard let message = String(data: data, encoding: .utf8) else {
+                throw TranscriberError.liveFailed("Could not encode OpenAI realtime event.")
             }
+
+            let semaphore = DispatchSemaphore(value: 0)
+            webSocket.send(.string(message)) { error in
+                if let error {
+                    let message = error.localizedDescription
+                    self.state.setError(message)
+                    self.writer.emit(LiveEvent(type: "error", error: message))
+                }
+                semaphore.signal()
+            }
+            semaphore.wait()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            state.setError(message)
+            writer.emit(LiveEvent(type: "error", error: message))
         }
     }
 
@@ -353,7 +422,7 @@ struct SpeechTranscriberCLI {
                     stopURL: URL(fileURLWithPath: CommandLine.arguments[3]),
                     localeIdentifier: CommandLine.arguments[4],
                     recordingURL: URL(fileURLWithPath: CommandLine.arguments[5]),
-                    apiKeyURL: URL(fileURLWithPath: CommandLine.arguments[6])
+                    clientSecretURL: URL(fileURLWithPath: CommandLine.arguments[6])
                 )
                 return
             }
@@ -389,12 +458,12 @@ struct SpeechTranscriberCLI {
         stopURL: URL,
         localeIdentifier: String,
         recordingURL: URL,
-        apiKeyURL: URL
+        clientSecretURL: URL
     ) async throws {
         let writer = try EventWriter(url: eventsURL)
         defer { writer.close() }
 
-        let apiKey = try readOpenAIAPIKey(from: apiKeyURL)
+        let clientSecret = try readRealtimeClientSecret(from: clientSecretURL)
         let languageCode = openAILanguageCode(from: localeIdentifier)
 
         do {
@@ -402,24 +471,31 @@ struct SpeechTranscriberCLI {
 
             let state = LiveState()
             let client = try OpenAIRealtimeTranscriptionClient(
-                apiKey: apiKey,
+                clientSecret: clientSecret,
                 writer: writer,
                 state: state
             )
-            await client.connect(languageCode: languageCode)
-
-            if let error = state.error() {
-                throw TranscriberError.liveFailed(error)
-            }
 
             let audioEngine = AVAudioEngine()
             let inputNode = audioEngine.inputNode
             let inputFormat = inputNode.outputFormat(forBus: 0)
             let recordingFile = try AVAudioFile(forWriting: recordingURL, settings: inputFormat.settings)
+            let tapBufferFrameCount: AVAudioFrameCount = 1024
             let startedAt = Date()
             let startedAtString = isoString(startedAt)
+            var isAudioCaptureActive = false
 
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
+            func stopAudioCapture() {
+                guard isAudioCaptureActive else {
+                    return
+                }
+
+                inputNode.removeTap(onBus: 0)
+                audioEngine.stop()
+                isAudioCaptureActive = false
+            }
+
+            inputNode.installTap(onBus: 0, bufferSize: tapBufferFrameCount, format: inputFormat) { buffer, _ in
                 if let pcmData = pcm16Mono24kData(from: buffer) {
                     client.enqueueAudio(pcmData)
                 }
@@ -429,17 +505,21 @@ struct SpeechTranscriberCLI {
                     writer.emit(LiveEvent(type: "level", level: level))
                 }
             }
+            isAudioCaptureActive = true
+            defer {
+                stopAudioCapture()
+            }
 
             audioEngine.prepare()
             try audioEngine.start()
             writer.emit(LiveEvent(type: "ready", recordingStartedAt: startedAtString))
+            await client.connect(languageCode: languageCode)
 
             while !FileManager.default.fileExists(atPath: stopURL.path), state.error() == nil {
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
 
-            inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
+            stopAudioCapture()
             try await Task.sleep(nanoseconds: 200_000_000)
             await client.flush()
 
@@ -448,8 +528,10 @@ struct SpeechTranscriberCLI {
                 throw TranscriberError.liveFailed(error)
             }
 
-            await client.commitAudio()
-            try await state.waitForFinalResult(timeoutSeconds: 8.0)
+            let didCommitAudio = await client.commitAudioIfReady()
+            if didCommitAudio {
+                try await state.waitForFinalResult(timeoutSeconds: 8.0)
+            }
             client.close()
 
             if let error = state.error() {
@@ -475,19 +557,19 @@ struct SpeechTranscriberCLI {
         }
     }
 
-    static func readOpenAIAPIKey(from url: URL) throws -> String {
+    static func readRealtimeClientSecret(from url: URL) throws -> String {
         defer {
             try? FileManager.default.removeItem(at: url)
         }
 
-        let key = try String(contentsOf: url, encoding: .utf8)
+        let clientSecret = try String(contentsOf: url, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !key.isEmpty else {
-            throw TranscriberError.missingOpenAIAPIKey
+        guard !clientSecret.isEmpty else {
+            throw TranscriberError.missingRealtimeClientSecret
         }
 
-        return key
+        return clientSecret
     }
 
     static func openAILanguageCode(from localeIdentifier: String) -> String {

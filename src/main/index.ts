@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { api } from '../../convex/_generated/api'
 import type {
   AppStateSnapshot,
+  AuthUser,
   MicrophoneStatus,
   TranscriptCleanupEngine,
   TranscriptHistoryEntry,
@@ -27,10 +28,18 @@ import type {
 } from '../shared/types'
 
 const DEFAULT_SHORTCUT = 'CommandOrControl+Shift+Space'
-const OVERLAY_SIZE = 248
+const CANCEL_SHORTCUT = 'Esc'
+const OVERLAY_WIDTH = 126
+const OVERLAY_HEIGHT = 40
+const OVERLAY_BOTTOM_INSET = 36
 const BUILD_TIME_CONVEX_URL = import.meta.env.VITE_CONVEX_URL as string | undefined
+const BUILD_MODE = import.meta.env.MODE as string | undefined
 const MAX_TRANSCRIPT_HISTORY = 40
 const OPENAI_REALTIME_LANGUAGE = 'en-US'
+const REALTIME_SECRET_EXPIRY_SKEW_MS = 30_000
+const REALTIME_SECRET_FALLBACK_TTL_MS = 60_000
+const DEV_ROUTE_LOAD_RETRIES = 20
+const DEV_ROUTE_LOAD_RETRY_DELAY_MS = 250
 
 let settingsWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
@@ -39,9 +48,20 @@ let isQuitting = false
 let liveTranscriber: LiveTranscriberSession | null = null
 let cleanupRunCounter = 0
 let convexClient: ConvexHttpClient | null = null
+let convexAuthToken: string | null = null
+let cancelShortcutRegistered = false
 let currentTranscriptHistoryEntryId: string | null = null
+let currentRecordingSessionId: string | null = null
+let recordingStopRequestedAtMs: number | null = null
+let speculativeCleanup: SpeculativeCleanupRun | null = null
+let pendingCanceledRecording: PendingCanceledRecording | null = null
+let cachedRealtimeTranscriptionSecret: CachedRealtimeTranscriptionSecret | null = null
+let realtimeTranscriptionSecretRequest: Promise<CachedRealtimeTranscriptionSecret> | null = null
 
 const appState: AppStateSnapshot = {
+  authStatus: 'loading',
+  authUser: null,
+  authError: null,
   isListening: false,
   shortcut: DEFAULT_SHORTCUT,
   shortcutRegistered: false,
@@ -64,7 +84,9 @@ const appState: AppStateSnapshot = {
   transcriptCleanupSource: null,
   transcriptCleanupEngine: null,
   transcriptCleanupCompletedAt: null,
+  transcriptCleanupDurationMs: null,
   cloudCleanupConfigured: false,
+  canceledRecordingAvailable: false,
   transcriptHistory: [],
   lastError: null,
   launchedAt: new Date().toISOString()
@@ -74,6 +96,7 @@ const preloadPath = join(__dirname, '../preload/index.js')
 const rendererEntry = join(__dirname, '../renderer/index.html')
 
 interface LiveTranscriberSession {
+  recordingSessionId: string
   process: ChildProcess
   eventPath: string
   stopPath: string
@@ -82,6 +105,7 @@ interface LiveTranscriberSession {
   processedLines: number
   isStopping: boolean
   isComplete: boolean
+  isCancelled: boolean
 }
 
 interface LiveTranscriptionEvent {
@@ -104,10 +128,50 @@ interface DictionaryEntry {
 interface CloudCleanupResult {
   cleanedTranscript: string
   model: string
+  requestStartedAt: string
+  requestCompletedAt: string
+  requestDurationMs: number
+}
+
+interface RealtimeTranscriptionSecret {
+  clientSecret: string
+  expiresAt: number | null
+  sessionId: string | null
+}
+
+interface CachedRealtimeTranscriptionSecret extends RealtimeTranscriptionSecret {
+  deploymentUrl: string
+  fetchedAtMs: number
+}
+
+type SpeculativeCleanupOutcome =
+  | {
+      ok: true
+      result: CloudCleanupResult
+    }
+  | {
+      ok: false
+      error: unknown
+    }
+
+interface SpeculativeCleanupRun {
+  sessionId: string
+  sourceTranscript: string
+  promise: Promise<SpeculativeCleanupOutcome>
 }
 
 interface TranscriptCleanupOptions {
   pasteOnComplete?: boolean
+}
+
+interface PendingCanceledRecording {
+  transcript: string
+  recordingStartedAt: string | null
+  recordingStoppedAt: string
+  recordingDurationMs: number
+  recordingSizeBytes: number
+  recordingMimeType: string | null
+  recordingDataUrl: string | null
 }
 
 const DEFAULT_DICTIONARY_ENTRIES: DictionaryEntry[] = [
@@ -140,18 +204,81 @@ function readMicrophoneStatus(): MicrophoneStatus {
 
 function snapshot(): AppStateSnapshot {
   appState.microphoneStatus = readMicrophoneStatus()
+  appState.cloudCleanupConfigured = Boolean(convexDeploymentUrl()) && hasAuthenticatedBackend()
+  appState.canceledRecordingAvailable = pendingCanceledRecording !== null
   return { ...appState }
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback
+}
+
+async function loadRendererFallback(
+  window: BrowserWindow,
+  route: 'settings' | 'overlay',
+  message: string
+): Promise<void> {
+  if (route === 'overlay') {
+    return
+  }
+
+  const escapedMessage = message
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+
+  await window.loadURL(
+    `data:text/html;charset=utf-8,${encodeURIComponent(
+      [
+        '<!doctype html>',
+        '<html><head><title>Speakeasy</title>',
+        '<style>',
+        'body{margin:0;display:grid;place-items:center;height:100vh;background:#eef1f4;color:#111316;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}',
+        'main{max-width:520px;padding:24px;background:white;border:1px solid #d9dee6;border-radius:8px}',
+        'h1{margin:0 0 8px;font-size:22px}p{margin:0;color:#606873;line-height:1.5}',
+        '</style></head><body><main>',
+        '<h1>Renderer failed to load</h1>',
+        `<p>${escapedMessage}</p>`,
+        '</main></body></html>'
+      ].join('')
+    )}`
+  )
 }
 
 async function loadRoute(window: BrowserWindow, route: 'settings' | 'overlay'): Promise<void> {
   const devUrl = process.env.ELECTRON_RENDERER_URL
 
   if (devUrl) {
-    await window.loadURL(`${devUrl}/#/${route}`)
+    const url = `${devUrl}/#/${route}`
+    for (let attempt = 0; attempt <= DEV_ROUTE_LOAD_RETRIES; attempt += 1) {
+      try {
+        await window.loadURL(url)
+        return
+      } catch (error) {
+        if (attempt === DEV_ROUTE_LOAD_RETRIES) {
+          const message = errorMessage(error, 'Renderer dev server was unavailable.')
+          console.error(`Could not load renderer route ${route}: ${message}`)
+          await loadRendererFallback(window, route, message)
+          return
+        }
+
+        await delay(DEV_ROUTE_LOAD_RETRY_DELAY_MS)
+      }
+    }
     return
   }
 
-  await window.loadFile(rendererEntry, { hash: route })
+  try {
+    await window.loadFile(rendererEntry, { hash: route })
+  } catch (error) {
+    const message = errorMessage(error, 'Renderer file could not be loaded.')
+    console.error(`Could not load renderer route ${route}: ${message}`)
+    await loadRendererFallback(window, route, message)
+  }
 }
 
 function baseWebPreferences(): Electron.BrowserWindowConstructorOptions['webPreferences'] {
@@ -163,9 +290,46 @@ function baseWebPreferences(): Electron.BrowserWindowConstructorOptions['webPref
   }
 }
 
+function clearPendingCanceledRecording(): void {
+  pendingCanceledRecording = null
+  appState.canceledRecordingAvailable = false
+}
+
+function durationBetweenIsoMs(startedAt: string | null, stoppedAt: string): number {
+  if (!startedAt) {
+    return 0
+  }
+
+  const startedAtMs = Date.parse(startedAt)
+  const stoppedAtMs = Date.parse(stoppedAt)
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(stoppedAtMs)) {
+    return 0
+  }
+
+  return Math.max(0, stoppedAtMs - startedAtMs)
+}
+
+function createPendingCanceledRecording(transcript: string): PendingCanceledRecording {
+  const recordingStoppedAt = new Date().toISOString()
+
+  return {
+    transcript,
+    recordingStartedAt: appState.recordingStartedAt,
+    recordingStoppedAt,
+    recordingDurationMs:
+      appState.recordingDurationMs || durationBetweenIsoMs(appState.recordingStartedAt, recordingStoppedAt),
+    recordingSizeBytes: appState.recordingSizeBytes,
+    recordingMimeType: appState.recordingMimeType,
+    recordingDataUrl: appState.recordingDataUrl
+  }
+}
+
 function resetRecordingState(): void {
+  clearPendingCanceledRecording()
   currentTranscriptHistoryEntryId = null
-  appState.transcriptionStatus = 'recording'
+  currentRecordingSessionId = randomUUID()
+  speculativeCleanup = null
+  appState.transcriptionStatus = 'starting'
   appState.audioLevel = 0
   appState.transcript = ''
   appState.interimTranscript = ''
@@ -176,15 +340,20 @@ function resetRecordingState(): void {
   appState.transcriptCleanupSource = null
   appState.transcriptCleanupEngine = null
   appState.transcriptCleanupCompletedAt = null
-  appState.recordingStartedAt = new Date().toISOString()
+  appState.transcriptCleanupDurationMs = null
+  appState.recordingStartedAt = null
   appState.recordingStoppedAt = null
   appState.recordingDurationMs = 0
   appState.recordingSizeBytes = 0
   appState.recordingMimeType = null
   appState.recordingDataUrl = null
+  recordingStopRequestedAtMs = null
 }
 
-function createTranscriptHistoryEntry(rawTranscript: string): string {
+function createTranscriptHistoryEntry(
+  rawTranscript: string,
+  transcriptionFinalizationDurationMs: number | null
+): string {
   const id = randomUUID()
   const entry: TranscriptHistoryEntry = {
     id,
@@ -193,27 +362,45 @@ function createTranscriptHistoryEntry(rawTranscript: string): string {
     cleanupStatus: 'idle',
     cleanupEngine: null,
     cleanupError: null,
+    cleanupModel: null,
+    cleanupStartedAt: null,
+    cleanupCompletedAt: null,
+    cleanupDurationMs: null,
+    cleanupRequestDurationMs: null,
+    transcriptionFinalizationDurationMs,
     recordingStartedAt: appState.recordingStartedAt,
     recordingStoppedAt: appState.recordingStoppedAt,
+    recordingDurationMs: appState.recordingDurationMs,
+    recordingSizeBytes: appState.recordingSizeBytes,
+    recordingMimeType: appState.recordingMimeType,
     createdAt: new Date().toISOString()
   }
 
   appState.transcriptHistory = [entry, ...appState.transcriptHistory].slice(0, MAX_TRANSCRIPT_HISTORY)
   currentTranscriptHistoryEntryId = id
+  persistTranscriptHistoryEntrySoon(entry)
   return id
 }
 
 function updateTranscriptHistoryEntry(
   id: string | null,
   patch: Partial<Omit<TranscriptHistoryEntry, 'id' | 'createdAt'>>
-): void {
+): TranscriptHistoryEntry | null {
   if (!id) {
-    return
+    return null
   }
 
+  let updatedEntry: TranscriptHistoryEntry | null = null
   appState.transcriptHistory = appState.transcriptHistory.map((entry) =>
-    entry.id === id ? { ...entry, ...patch } : entry
+    entry.id === id
+      ? (updatedEntry = {
+          ...entry,
+          ...patch
+        })
+      : entry
   )
+
+  return updatedEntry
 }
 
 function historyEntryIdForSource(sourceTranscript: string): string | null {
@@ -229,6 +416,27 @@ function historyEntryIdForSource(sourceTranscript: string): string | null {
     appState.transcriptHistory.find((entry) => entry.rawTranscript === sourceTranscript)?.id ??
     null
   )
+}
+
+function cleanupDurationFromStopMs(): number | null {
+  const fallbackStoppedAt = appState.recordingStoppedAt
+    ? Date.parse(appState.recordingStoppedAt)
+    : Number.NaN
+  const startedAtMs = recordingStopRequestedAtMs ?? fallbackStoppedAt
+
+  if (!Number.isFinite(startedAtMs)) {
+    return null
+  }
+
+  return Math.max(0, Date.now() - startedAtMs)
+}
+
+function transcriptionFinalizationDurationMs(): number | null {
+  if (recordingStopRequestedAtMs === null) {
+    return null
+  }
+
+  return Math.max(0, Date.now() - recordingStopRequestedAtMs)
 }
 
 function configurePermissions(): void {
@@ -303,10 +511,23 @@ function showSettingsWindow(): void {
   window.focus()
 }
 
+function bottomCenterOverlayBounds(): Electron.Rectangle {
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+  const { workArea } = display
+  const x = Math.round(workArea.x + workArea.width / 2 - OVERLAY_WIDTH / 2)
+  const y = Math.round(workArea.y + workArea.height - OVERLAY_HEIGHT - OVERLAY_BOTTOM_INSET)
+
+  return { x, y, width: OVERLAY_WIDTH, height: OVERLAY_HEIGHT }
+}
+
+function setOverlayBounds(window: BrowserWindow, bounds: Electron.Rectangle): void {
+  window.setBounds(bounds)
+}
+
 function createOverlayWindow(): BrowserWindow {
   const window = new BrowserWindow({
-    width: OVERLAY_SIZE,
-    height: OVERLAY_SIZE,
+    width: OVERLAY_WIDTH,
+    height: OVERLAY_HEIGHT,
     frame: false,
     resizable: false,
     movable: false,
@@ -319,13 +540,13 @@ function createOverlayWindow(): BrowserWindow {
     skipTaskbar: true,
     show: false,
     focusable: false,
+    acceptFirstMouse: true,
     backgroundColor: '#00000000',
     webPreferences: baseWebPreferences()
   })
 
   window.setAlwaysOnTop(true, 'floating')
   window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-  window.setIgnoreMouseEvents(true, { forward: true })
   window.on('closed', () => {
     overlayWindow = null
   })
@@ -336,12 +557,7 @@ function createOverlayWindow(): BrowserWindow {
 }
 
 function positionOverlay(window: BrowserWindow): void {
-  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
-  const { workArea } = display
-  const x = Math.round(workArea.x + workArea.width / 2 - OVERLAY_SIZE / 2)
-  const y = Math.round(workArea.y + workArea.height - OVERLAY_SIZE - 72)
-
-  window.setBounds({ x, y, width: OVERLAY_SIZE, height: OVERLAY_SIZE })
+  setOverlayBounds(window, bottomCenterOverlayBounds())
 }
 
 function showOverlay(): void {
@@ -352,6 +568,27 @@ function showOverlay(): void {
 
 function hideOverlay(): void {
   overlayWindow?.hide()
+}
+
+function registerCancelShortcut(): void {
+  if (cancelShortcutRegistered) {
+    return
+  }
+
+  cancelShortcutRegistered = globalShortcut.register(CANCEL_SHORTCUT, () => {
+    if (appState.isListening) {
+      void cancelLiveTranscriber({ offerUndo: true })
+    }
+  })
+}
+
+function unregisterCancelShortcut(): void {
+  if (!cancelShortcutRegistered) {
+    return
+  }
+
+  globalShortcut.unregister(CANCEL_SHORTCUT)
+  cancelShortcutRegistered = false
 }
 
 function broadcastState(): AppStateSnapshot {
@@ -375,9 +612,9 @@ function speechHelperBundlePath(): string {
   return join(app.getAppPath(), 'build/native/SpeechTranscriber.app')
 }
 
-function readEnvFileValue(name: string): string | null {
+function readEnvValueFromFile(filePath: string, name: string): string | null {
   try {
-    const contents = readFileSync(join(app.getAppPath(), '.env.local'), 'utf8')
+    const contents = readFileSync(filePath, 'utf8')
 
     for (const line of contents.split(/\r?\n/)) {
       const trimmed = line.trim()
@@ -408,6 +645,29 @@ function readEnvFileValue(name: string): string | null {
   return null
 }
 
+function frontendEnvFilePaths(): string[] {
+  const mode = BUILD_MODE?.trim() || (app.isPackaged ? 'production' : 'development')
+  const envDir = join(app.getAppPath(), 'env/frontend')
+
+  return [
+    join(envDir, `.env.${mode}.local`),
+    join(envDir, `.env.${mode}`),
+    join(envDir, '.env.local'),
+    join(envDir, '.env')
+  ]
+}
+
+function readFrontendEnvFileValue(name: string): string | null {
+  for (const filePath of frontendEnvFilePaths()) {
+    const value = readEnvValueFromFile(filePath, name)
+    if (value) {
+      return value
+    }
+  }
+
+  return null
+}
+
 function convexDeploymentUrl(): string | null {
   const fromProcess = process.env.VITE_CONVEX_URL?.trim()
   if (fromProcess) {
@@ -419,30 +679,256 @@ function convexDeploymentUrl(): string | null {
     return fromBuild
   }
 
-  return readEnvFileValue('VITE_CONVEX_URL')
+  return readFrontendEnvFileValue('VITE_CONVEX_URL')
 }
 
-function openAIAPIKey(): string | null {
-  const fromProcess = process.env.OPENAI_API_KEY?.trim()
-  if (fromProcess) {
-    return fromProcess
-  }
-
-  return readEnvFileValue('OPENAI_API_KEY')
+function hasAuthenticatedBackend(): boolean {
+  return Boolean(convexAuthToken && appState.authStatus === 'authenticated')
 }
 
 function getConvexClient(): ConvexHttpClient {
   const deploymentUrl = convexDeploymentUrl()
 
   if (!deploymentUrl) {
-    throw new Error('VITE_CONVEX_URL is not configured for OpenAI cleanup.')
+    throw new Error('VITE_CONVEX_URL is not configured for Convex backend calls.')
   }
 
   if (!convexClient || convexClient.url !== deploymentUrl) {
     convexClient = new ConvexHttpClient(deploymentUrl)
   }
 
+  if (convexAuthToken) {
+    convexClient.setAuth(convexAuthToken)
+  } else {
+    convexClient.clearAuth()
+  }
+
   return convexClient
+}
+
+function resetAuthenticatedBackendState(): void {
+  convexAuthToken = null
+  convexClient?.clearAuth()
+  cachedRealtimeTranscriptionSecret = null
+  realtimeTranscriptionSecretRequest = null
+  appState.authStatus = 'signed-out'
+  appState.authUser = null
+  appState.authError = null
+  appState.transcriptHistory = []
+}
+
+function authErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'Convex authentication failed.'
+}
+
+async function updateAuthToken(token: string | null): Promise<AppStateSnapshot> {
+  const nextToken = token?.trim() ?? ''
+
+  if (!nextToken) {
+    if (appState.isListening) {
+      await cancelLiveTranscriber({ offerUndo: false })
+    }
+    resetAuthenticatedBackendState()
+    return broadcastState()
+  }
+
+  if (convexAuthToken === nextToken && appState.authStatus === 'authenticated') {
+    return snapshot()
+  }
+
+  convexAuthToken = nextToken
+  appState.authStatus = 'loading'
+  appState.authError = null
+  broadcastState()
+
+  try {
+    const client = getConvexClient()
+    const user: AuthUser | null = await client.query(api.users.current, {})
+    if (!user) {
+      throw new Error('Signed in, but the Clerk webhook has not provisioned this user in Convex yet.')
+    }
+
+    appState.authStatus = 'authenticated'
+    appState.authUser = user
+    appState.authError = null
+    await loadPersistedTranscriptHistory()
+    prefetchRealtimeTranscriptionSecret()
+  } catch (error) {
+    const message = authErrorMessage(error)
+    convexAuthToken = null
+    convexClient?.clearAuth()
+    cachedRealtimeTranscriptionSecret = null
+    realtimeTranscriptionSecretRequest = null
+    appState.authStatus = 'error'
+    appState.authUser = null
+    appState.authError = message
+    appState.transcriptHistory = []
+    console.error(`Could not authenticate Convex client: ${message}`)
+  }
+
+  return broadcastState()
+}
+
+function openAIRealtimeLanguageCode(): string {
+  return OPENAI_REALTIME_LANGUAGE.replace(/_/g, '-').split('-')[0] || 'en'
+}
+
+async function createRealtimeTranscriptionSecret(): Promise<RealtimeTranscriptionSecret> {
+  const client = getConvexClient()
+  return await client.action(api.transcription.createRealtimeTranscriptionSecret, {
+    language: openAIRealtimeLanguageCode()
+  })
+}
+
+function realtimeSecretExpiryMs(secret: CachedRealtimeTranscriptionSecret): number {
+  if (secret.expiresAt === null) {
+    return secret.fetchedAtMs + REALTIME_SECRET_FALLBACK_TTL_MS
+  }
+
+  return secret.expiresAt > 1_000_000_000_000 ? secret.expiresAt : secret.expiresAt * 1000
+}
+
+function isRealtimeTranscriptionSecretUsable(
+  secret: CachedRealtimeTranscriptionSecret | null
+): secret is CachedRealtimeTranscriptionSecret {
+  if (!secret?.clientSecret.trim()) {
+    return false
+  }
+
+  if (secret.deploymentUrl !== convexDeploymentUrl()) {
+    return false
+  }
+
+  return realtimeSecretExpiryMs(secret) - Date.now() > REALTIME_SECRET_EXPIRY_SKEW_MS
+}
+
+async function fetchRealtimeTranscriptionSecret(): Promise<CachedRealtimeTranscriptionSecret> {
+  const deploymentUrl = convexDeploymentUrl()
+  if (!deploymentUrl) {
+    throw new Error('VITE_CONVEX_URL is not configured for Convex backend calls.')
+  }
+
+  const secret = await createRealtimeTranscriptionSecret()
+  return {
+    ...secret,
+    deploymentUrl,
+    fetchedAtMs: Date.now()
+  }
+}
+
+async function refreshRealtimeTranscriptionSecret(): Promise<CachedRealtimeTranscriptionSecret> {
+  if (realtimeTranscriptionSecretRequest) {
+    return await realtimeTranscriptionSecretRequest
+  }
+
+  const request = fetchRealtimeTranscriptionSecret()
+  realtimeTranscriptionSecretRequest = request
+
+  try {
+    const secret = await request
+    cachedRealtimeTranscriptionSecret = secret
+    return secret
+  } finally {
+    if (realtimeTranscriptionSecretRequest === request) {
+      realtimeTranscriptionSecretRequest = null
+    }
+  }
+}
+
+function prefetchRealtimeTranscriptionSecret(): void {
+  if (isQuitting || !convexDeploymentUrl() || !hasAuthenticatedBackend()) {
+    return
+  }
+
+  if (isRealtimeTranscriptionSecretUsable(cachedRealtimeTranscriptionSecret)) {
+    return
+  }
+
+  void refreshRealtimeTranscriptionSecret().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : 'Unknown realtime secret prefetch error.'
+    console.error(`Could not prefetch realtime transcription secret: ${message}`)
+  })
+}
+
+async function takeRealtimeTranscriptionSecret(): Promise<CachedRealtimeTranscriptionSecret> {
+  if (isRealtimeTranscriptionSecretUsable(cachedRealtimeTranscriptionSecret)) {
+    const secret = cachedRealtimeTranscriptionSecret
+    cachedRealtimeTranscriptionSecret = null
+    prefetchRealtimeTranscriptionSecret()
+    return secret
+  }
+
+  cachedRealtimeTranscriptionSecret = null
+  const secret = await refreshRealtimeTranscriptionSecret()
+
+  if (!isRealtimeTranscriptionSecretUsable(secret)) {
+    cachedRealtimeTranscriptionSecret = null
+    throw new Error('Realtime transcription client secret expired before use.')
+  }
+
+  if (cachedRealtimeTranscriptionSecret === secret) {
+    cachedRealtimeTranscriptionSecret = null
+  }
+
+  prefetchRealtimeTranscriptionSecret()
+  return secret
+}
+
+function persistTranscriptHistoryEntrySoon(entry: TranscriptHistoryEntry | null): void {
+  if (!entry) {
+    return
+  }
+
+  void persistTranscriptHistoryEntry(entry)
+}
+
+async function persistTranscriptHistoryEntry(entry: TranscriptHistoryEntry): Promise<void> {
+  if (!convexDeploymentUrl() || !hasAuthenticatedBackend()) {
+    return
+  }
+
+  try {
+    const client = getConvexClient()
+    await client.mutation(api.conversations.upsert, {
+      conversationId: entry.id,
+      rawTranscript: entry.rawTranscript,
+      cleanedTranscript: entry.cleanedTranscript,
+      cleanupStatus: entry.cleanupStatus,
+      cleanupEngine: entry.cleanupEngine,
+      cleanupError: entry.cleanupError,
+      cleanupModel: entry.cleanupModel,
+      cleanupStartedAt: entry.cleanupStartedAt,
+      cleanupCompletedAt: entry.cleanupCompletedAt,
+      cleanupDurationMs: entry.cleanupDurationMs,
+      cleanupRequestDurationMs: entry.cleanupRequestDurationMs,
+      transcriptionFinalizationDurationMs: entry.transcriptionFinalizationDurationMs,
+      recordingStartedAt: entry.recordingStartedAt,
+      recordingStoppedAt: entry.recordingStoppedAt,
+      recordingDurationMs: entry.recordingDurationMs,
+      recordingSizeBytes: entry.recordingSizeBytes,
+      recordingMimeType: entry.recordingMimeType,
+      createdAt: entry.createdAt
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown Convex persistence error.'
+    console.error(`Could not save transcript history: ${message}`)
+  }
+}
+
+async function loadPersistedTranscriptHistory(): Promise<void> {
+  if (!convexDeploymentUrl() || !hasAuthenticatedBackend()) {
+    return
+  }
+
+  try {
+    const client = getConvexClient()
+    appState.transcriptHistory = await client.query(api.conversations.listRecent, {
+      limit: MAX_TRANSCRIPT_HISTORY
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown Convex history load error.'
+    console.error(`Could not load transcript history: ${message}`)
+  }
 }
 
 function cleanupContext(): string {
@@ -451,12 +937,106 @@ function cleanupContext(): string {
 
 async function runCloudCleanup(transcript: string): Promise<CloudCleanupResult> {
   const client = getConvexClient()
-  return await client.action(api.cleanup.cleanTranscript, {
+  const requestStartedAtMs = Date.now()
+  const requestStartedAt = new Date(requestStartedAtMs).toISOString()
+  const result = await client.action(api.cleanup.cleanTranscript, {
     transcript,
     instructions: appState.transcriptCleanupInstructions.trim() || undefined,
     dictionaryEntries: DEFAULT_DICTIONARY_ENTRIES,
     context: cleanupContext()
   })
+  const requestCompletedAtMs = Date.now()
+
+  return {
+    ...result,
+    requestStartedAt,
+    requestCompletedAt: new Date(requestCompletedAtMs).toISOString(),
+    requestDurationMs: Math.max(0, requestCompletedAtMs - requestStartedAtMs)
+  }
+}
+
+function currentTranscriptCandidate(): string {
+  return (appState.interimTranscript || appState.transcript).trim()
+}
+
+function normalizedTranscriptWordSequence(transcript: string): string {
+  return transcript
+    .toLowerCase()
+    .replace(/['\u2019]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
+}
+
+function transcriptsHaveSameWords(left: string, right: string): boolean {
+  const normalizedLeft = normalizedTranscriptWordSequence(left)
+  const normalizedRight = normalizedTranscriptWordSequence(right)
+
+  return normalizedLeft !== '' && normalizedLeft === normalizedRight
+}
+
+function matchingSpeculativeCleanup(sourceTranscript: string): SpeculativeCleanupRun | null {
+  if (
+    !speculativeCleanup ||
+    !currentRecordingSessionId ||
+    speculativeCleanup.sessionId !== currentRecordingSessionId
+  ) {
+    return null
+  }
+
+  if (!transcriptsHaveSameWords(speculativeCleanup.sourceTranscript, sourceTranscript)) {
+    return null
+  }
+
+  return speculativeCleanup
+}
+
+function markTranscriptCleanupInProgress(sourceTranscript: string): void {
+  appState.cloudCleanupConfigured = Boolean(convexDeploymentUrl())
+  appState.transcriptCleanupStatus = 'cleaning'
+  appState.cleanedTranscript = ''
+  appState.transcriptCleanupError = null
+  appState.transcriptCleanupSource = sourceTranscript
+  appState.transcriptCleanupEngine = null
+  appState.transcriptCleanupCompletedAt = null
+  appState.transcriptCleanupDurationMs = null
+  const updatedEntry = updateTranscriptHistoryEntry(historyEntryIdForSource(sourceTranscript), {
+    cleanupStatus: 'cleaning',
+    cleanupEngine: null,
+    cleanupError: null,
+    cleanupModel: null,
+    cleanupStartedAt: new Date().toISOString(),
+    cleanupCompletedAt: null,
+    cleanupDurationMs: null,
+    cleanupRequestDurationMs: null
+  })
+  persistTranscriptHistoryEntrySoon(updatedEntry)
+}
+
+function beginTranscriptCleanup(sourceTranscript: string): number {
+  cleanupRunCounter += 1
+  markTranscriptCleanupInProgress(sourceTranscript)
+  broadcastState()
+  return cleanupRunCounter
+}
+
+function startSpeculativeTranscriptCleanup(sourceTranscript: string): void {
+  const transcript = sourceTranscript.trim()
+  const sessionId = currentRecordingSessionId
+
+  if (!sessionId || !transcript || !convexDeploymentUrl() || !hasAuthenticatedBackend()) {
+    return
+  }
+
+  markTranscriptCleanupInProgress(transcript)
+  speculativeCleanup = {
+    sessionId,
+    sourceTranscript: transcript,
+    promise: runCloudCleanup(transcript).then(
+      (result) => ({ ok: true, result }),
+      (error: unknown) => ({ ok: false, error })
+    )
+  }
 }
 
 async function pasteTextToFocusedApp(text: string): Promise<void> {
@@ -522,7 +1102,7 @@ async function createLiveSessionPaths(): Promise<{
   eventPath: string
   stopPath: string
   audioPath: string
-  apiKeyPath: string
+  clientSecretPath: string
 }> {
   const sessionDirectory = join(app.getPath('userData'), 'live-transcriptions', randomUUID())
   await mkdir(sessionDirectory, { recursive: true })
@@ -532,7 +1112,7 @@ async function createLiveSessionPaths(): Promise<{
     eventPath: join(sessionDirectory, 'events.jsonl'),
     stopPath: join(sessionDirectory, 'stop'),
     audioPath: join(sessionDirectory, 'recording.wav'),
-    apiKeyPath: join(sessionDirectory, 'openai-api-key')
+    clientSecretPath: join(sessionDirectory, 'openai-realtime-client-secret')
   }
 }
 
@@ -549,6 +1129,13 @@ async function handleLiveTranscriptionEvent(
   session: LiveTranscriberSession,
   event: LiveTranscriptionEvent
 ): Promise<void> {
+  if (session.isCancelled || session.recordingSessionId !== currentRecordingSessionId) {
+    if (event.type === 'complete') {
+      session.isComplete = true
+    }
+    return
+  }
+
   switch (event.type) {
     case 'ready':
       appState.transcriptionStatus = 'recording'
@@ -591,8 +1178,9 @@ async function handleLiveTranscriptionEvent(
       appState.recordingMimeType = event.recordingMimeType ?? 'audio/wav'
       appState.recordingDataUrl = await audioFileDataUrl(session.audioPath)
       if (appState.transcript.trim()) {
-        createTranscriptHistoryEntry(appState.transcript)
+        createTranscriptHistoryEntry(appState.transcript, transcriptionFinalizationDurationMs())
       }
+      unregisterCancelShortcut()
       hideOverlay()
       broadcastState()
       void runTranscriptCleanup({ pasteOnComplete: true })
@@ -604,6 +1192,7 @@ async function handleLiveTranscriptionEvent(
       appState.transcriptionStatus = 'error'
       appState.transcriptionError = event.error ?? 'Live transcription failed.'
       appState.lastError = appState.transcriptionError
+      unregisterCancelShortcut()
       hideOverlay()
       broadcastState()
       break
@@ -635,17 +1224,22 @@ async function pollLiveTranscriberEvents(session: LiveTranscriberSession): Promi
   }
 }
 
-async function startLiveTranscriber(): Promise<void> {
+async function startLiveTranscriber(recordingSessionId: string | null): Promise<void> {
   await stopLiveTranscriber()
 
-  const apiKey = openAIAPIKey()
-  if (!apiKey) {
-    throw new Error('OPENAI_API_KEY is not configured for realtime transcription.')
+  if (!recordingSessionId || currentRecordingSessionId !== recordingSessionId || !appState.isListening) {
+    return
   }
 
-  const { eventPath, stopPath, audioPath, apiKeyPath } = await createLiveSessionPaths()
+  const realtimeSecret = await takeRealtimeTranscriptionSecret()
+
+  if (currentRecordingSessionId !== recordingSessionId || !appState.isListening) {
+    return
+  }
+
+  const { eventPath, stopPath, audioPath, clientSecretPath } = await createLiveSessionPaths()
   await writeFile(eventPath, '')
-  await writeFile(apiKeyPath, apiKey, { encoding: 'utf8', mode: 0o600 })
+  await writeFile(clientSecretPath, realtimeSecret.clientSecret, { encoding: 'utf8', mode: 0o600 })
 
   const child = spawn(
     '/usr/bin/open',
@@ -659,7 +1253,7 @@ async function startLiveTranscriber(): Promise<void> {
       stopPath,
       OPENAI_REALTIME_LANGUAGE,
       audioPath,
-      apiKeyPath
+      clientSecretPath
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe']
@@ -667,6 +1261,7 @@ async function startLiveTranscriber(): Promise<void> {
   )
 
   const session: LiveTranscriberSession = {
+    recordingSessionId,
     process: child,
     eventPath,
     stopPath,
@@ -678,7 +1273,8 @@ async function startLiveTranscriber(): Promise<void> {
     }, 80),
     processedLines: 0,
     isStopping: false,
-    isComplete: false
+    isComplete: false,
+    isCancelled: false
   }
   liveTranscriber = session
 
@@ -689,9 +1285,12 @@ async function startLiveTranscriber(): Promise<void> {
   })
   child.on('error', (error) => {
     clearInterval(session.poller)
-    void rm(apiKeyPath, { force: true })
+    void rm(clientSecretPath, { force: true })
     if (liveTranscriber === session) {
       liveTranscriber = null
+    }
+    if (session.isCancelled) {
+      return
     }
     appState.transcriptionStatus = 'error'
     appState.transcriptionError = error.message
@@ -700,10 +1299,26 @@ async function startLiveTranscriber(): Promise<void> {
   })
   child.on('close', (code) => {
     clearInterval(session.poller)
-    void rm(apiKeyPath, { force: true })
+    void rm(clientSecretPath, { force: true })
     void pollLiveTranscriberEvents(session).finally(() => {
       if (liveTranscriber === session) {
         liveTranscriber = null
+      }
+
+      if (session.isCancelled) {
+        appState.audioLevel = 0
+        appState.isListening = false
+        appState.transcriptionStatus = 'idle'
+        appState.transcriptionError = null
+        appState.interimTranscript = ''
+        appState.transcript = ''
+        if (pendingCanceledRecording) {
+          showOverlay()
+        } else {
+          hideOverlay()
+        }
+        broadcastState()
+        return
       }
 
       if (!session.isComplete && appState.transcriptionStatus !== 'error') {
@@ -713,6 +1328,7 @@ async function startLiveTranscriber(): Promise<void> {
         appState.transcriptionError = appState.transcript
           ? null
           : stderr.trim() || `Speech helper exited before completing, code ${code}.`
+        unregisterCancelShortcut()
         hideOverlay()
         broadcastState()
       }
@@ -727,6 +1343,98 @@ async function stopLiveTranscriber(): Promise<void> {
 
   liveTranscriber.isStopping = true
   await writeFile(liveTranscriber.stopPath, new Date().toISOString())
+}
+
+async function cancelLiveTranscriber({
+  offerUndo = true
+}: {
+  offerUndo?: boolean
+} = {}): Promise<AppStateSnapshot> {
+  const transcriptCandidate = currentTranscriptCandidate()
+  const session = liveTranscriber
+  if (session) {
+    session.isCancelled = true
+  }
+
+  if (offerUndo && transcriptCandidate) {
+    pendingCanceledRecording = createPendingCanceledRecording(transcriptCandidate)
+    appState.canceledRecordingAvailable = true
+  } else {
+    clearPendingCanceledRecording()
+  }
+
+  unregisterCancelShortcut()
+  currentRecordingSessionId = null
+  recordingStopRequestedAtMs = null
+  speculativeCleanup = null
+  appState.isListening = false
+  appState.audioLevel = 0
+  appState.transcriptionStatus = 'idle'
+  appState.transcript = ''
+  appState.interimTranscript = ''
+  appState.transcriptionError = null
+  appState.lastError = null
+  appState.recordingStartedAt = null
+  appState.recordingStoppedAt = null
+  appState.recordingDurationMs = 0
+  appState.recordingSizeBytes = 0
+  appState.recordingMimeType = null
+  appState.recordingDataUrl = null
+
+  if (session && !session.isStopping) {
+    session.isStopping = true
+    await writeFile(session.stopPath, new Date().toISOString()).catch((error: unknown) => {
+      appState.lastError = error instanceof Error ? error.message : 'Could not cancel live transcription.'
+    })
+  }
+
+  if (pendingCanceledRecording) {
+    showOverlay()
+  } else {
+    hideOverlay()
+  }
+  return broadcastState()
+}
+
+function pasteCanceledRecording(): AppStateSnapshot {
+  const recording = pendingCanceledRecording
+  clearPendingCanceledRecording()
+
+  if (!recording || !recording.transcript.trim()) {
+    hideOverlay()
+    return broadcastState()
+  }
+
+  currentTranscriptHistoryEntryId = null
+  currentRecordingSessionId = null
+  recordingStopRequestedAtMs = null
+  speculativeCleanup = null
+  appState.lastError = null
+  appState.isListening = false
+  appState.audioLevel = 0
+  appState.transcriptionStatus = 'complete'
+  appState.transcript = recording.transcript
+  appState.interimTranscript = ''
+  appState.transcriptionError = null
+  appState.recordingStartedAt = recording.recordingStartedAt
+  appState.recordingStoppedAt = recording.recordingStoppedAt
+  appState.recordingDurationMs = recording.recordingDurationMs
+  appState.recordingSizeBytes = recording.recordingSizeBytes
+  appState.recordingMimeType = recording.recordingMimeType
+  appState.recordingDataUrl = recording.recordingDataUrl
+  appState.transcriptCleanupStatus = 'idle'
+  appState.cleanedTranscript = ''
+  appState.transcriptCleanupError = null
+  appState.transcriptCleanupSource = null
+  appState.transcriptCleanupEngine = null
+  appState.transcriptCleanupCompletedAt = null
+  appState.transcriptCleanupDurationMs = null
+
+  createTranscriptHistoryEntry(recording.transcript, null)
+  hideOverlay()
+  const nextState = broadcastState()
+  void runTranscriptCleanup({ pasteOnComplete: true })
+  return nextState
 }
 
 function updateTranscriptCleanup(payload: TranscriptCleanupUpdatePayload): AppStateSnapshot {
@@ -754,6 +1462,10 @@ function updateTranscriptCleanup(payload: TranscriptCleanupUpdatePayload): AppSt
     appState.transcriptCleanupCompletedAt = payload.completedAt
   }
 
+  if (payload.durationMs !== undefined) {
+    appState.transcriptCleanupDurationMs = payload.durationMs
+  }
+
   return broadcastState()
 }
 
@@ -763,35 +1475,44 @@ function isStaleCleanupRun(runId: number, sourceTranscript: string): boolean {
 
 function completeTranscriptCleanup(
   sourceTranscript: string,
-  cleanedTranscript: string,
+  cloudResult: CloudCleanupResult,
   engine: TranscriptCleanupEngine
-): void {
+): TranscriptHistoryEntry | null {
   appState.transcriptCleanupStatus = 'complete'
-  appState.cleanedTranscript = cleanedTranscript
+  appState.cleanedTranscript = cloudResult.cleanedTranscript
   appState.transcriptCleanupError = null
   appState.transcriptCleanupSource = sourceTranscript
   appState.transcriptCleanupEngine = engine
-  appState.transcriptCleanupCompletedAt = new Date().toISOString()
-  updateTranscriptHistoryEntry(historyEntryIdForSource(sourceTranscript), {
-    cleanedTranscript,
+  appState.transcriptCleanupCompletedAt = cloudResult.requestCompletedAt
+  appState.transcriptCleanupDurationMs = cleanupDurationFromStopMs()
+  return updateTranscriptHistoryEntry(historyEntryIdForSource(sourceTranscript), {
+    cleanedTranscript: cloudResult.cleanedTranscript,
     cleanupStatus: 'complete',
     cleanupEngine: engine,
-    cleanupError: null
+    cleanupError: null,
+    cleanupModel: cloudResult.model,
+    cleanupStartedAt: cloudResult.requestStartedAt,
+    cleanupCompletedAt: cloudResult.requestCompletedAt,
+    cleanupDurationMs: appState.transcriptCleanupDurationMs,
+    cleanupRequestDurationMs: cloudResult.requestDurationMs
   })
 }
 
-function failTranscriptCleanup(sourceTranscript: string, message: string): void {
+function failTranscriptCleanup(sourceTranscript: string, message: string): TranscriptHistoryEntry | null {
   appState.transcriptCleanupStatus = 'error'
   appState.cleanedTranscript = ''
   appState.transcriptCleanupError = message
   appState.transcriptCleanupSource = sourceTranscript
   appState.transcriptCleanupEngine = null
   appState.transcriptCleanupCompletedAt = null
-  updateTranscriptHistoryEntry(historyEntryIdForSource(sourceTranscript), {
+  appState.transcriptCleanupDurationMs = cleanupDurationFromStopMs()
+  return updateTranscriptHistoryEntry(historyEntryIdForSource(sourceTranscript), {
     cleanedTranscript: '',
     cleanupStatus: 'error',
     cleanupEngine: null,
-    cleanupError: message
+    cleanupError: message,
+    cleanupCompletedAt: new Date().toISOString(),
+    cleanupDurationMs: appState.transcriptCleanupDurationMs
   })
 }
 
@@ -801,32 +1522,38 @@ async function runTranscriptCleanup(options: TranscriptCleanupOptions = {}): Pro
     return snapshot()
   }
 
-  const runId = cleanupRunCounter + 1
-  cleanupRunCounter = runId
-  appState.cloudCleanupConfigured = Boolean(convexDeploymentUrl())
-  appState.transcriptCleanupStatus = 'cleaning'
-  appState.cleanedTranscript = ''
-  appState.transcriptCleanupError = null
-  appState.transcriptCleanupSource = sourceTranscript
-  appState.transcriptCleanupEngine = null
-  appState.transcriptCleanupCompletedAt = null
-  updateTranscriptHistoryEntry(historyEntryIdForSource(sourceTranscript), {
-    cleanupStatus: 'cleaning',
-    cleanupEngine: null,
-    cleanupError: null
-  })
-  broadcastState()
+  const runId = beginTranscriptCleanup(sourceTranscript)
 
-  if (!convexDeploymentUrl()) {
-    failTranscriptCleanup(sourceTranscript, 'OpenAI cleanup is not configured.')
+  if (!convexDeploymentUrl() || !hasAuthenticatedBackend()) {
+    failTranscriptCleanup(sourceTranscript, 'Sign in to clean transcripts.')
     broadcastState()
     return snapshot()
   }
 
   try {
-    const cloudResult = await runCloudCleanup(sourceTranscript)
+    const speculativeResult = matchingSpeculativeCleanup(sourceTranscript)
+    if (!speculativeResult && speculativeCleanup?.sessionId === currentRecordingSessionId) {
+      speculativeCleanup = null
+    }
+
+    let cloudResult: CloudCleanupResult
+
+    if (speculativeResult) {
+      const outcome = await speculativeResult.promise
+      if (speculativeCleanup === speculativeResult) {
+        speculativeCleanup = null
+      }
+
+      cloudResult = outcome.ok ? outcome.result : await runCloudCleanup(sourceTranscript)
+    } else {
+      cloudResult = await runCloudCleanup(sourceTranscript)
+    }
+
     if (!isStaleCleanupRun(runId, sourceTranscript)) {
-      completeTranscriptCleanup(sourceTranscript, cloudResult.cleanedTranscript, 'openai')
+      const updatedEntry = completeTranscriptCleanup(sourceTranscript, cloudResult, 'openai')
+      if (updatedEntry) {
+        await persistTranscriptHistoryEntry(updatedEntry)
+      }
       broadcastState()
       if (options.pasteOnComplete) {
         await pasteCompletedTranscript(cloudResult.cleanedTranscript)
@@ -835,7 +1562,13 @@ async function runTranscriptCleanup(options: TranscriptCleanupOptions = {}): Pro
   } catch (error) {
     if (!isStaleCleanupRun(runId, sourceTranscript)) {
       const cloudFailure = error instanceof Error ? error.message : 'OpenAI cleanup failed.'
-      failTranscriptCleanup(sourceTranscript, `OpenAI cleanup failed: ${cloudFailure}`)
+      const updatedEntry = failTranscriptCleanup(
+        sourceTranscript,
+        `OpenAI cleanup failed: ${cloudFailure}`
+      )
+      if (updatedEntry) {
+        await persistTranscriptHistoryEntry(updatedEntry)
+      }
       broadcastState()
     }
   }
@@ -875,19 +1608,32 @@ async function setListening(isListening: boolean): Promise<AppStateSnapshot> {
   }
 
   if (isListening) {
+    if (!hasAuthenticatedBackend()) {
+      appState.lastError = 'Sign in to start recording.'
+      showSettingsWindow()
+      return broadcastState()
+    }
+
     appState.lastError = null
     resetRecordingState()
     appState.isListening = true
+    registerCancelShortcut()
     showOverlay()
     const nextState = broadcastState()
+    const recordingSessionId = currentRecordingSessionId
 
-    void startLiveTranscriber().catch((error: unknown) => {
+    void startLiveTranscriber(recordingSessionId).catch((error: unknown) => {
+      if (currentRecordingSessionId !== recordingSessionId || !appState.isListening) {
+        return
+      }
+
       const message = error instanceof Error ? error.message : 'Live transcription could not start.'
       appState.isListening = false
       appState.transcriptionStatus = 'error'
       appState.transcriptionError = message
       appState.lastError = message
       appState.audioLevel = 0
+      unregisterCancelShortcut()
       hideOverlay()
       broadcastState()
     })
@@ -897,9 +1643,16 @@ async function setListening(isListening: boolean): Promise<AppStateSnapshot> {
 
   appState.isListening = false
   appState.audioLevel = 0
+  unregisterCancelShortcut()
   if (appState.transcriptionStatus === 'recording') {
+    const cleanupCandidate = currentTranscriptCandidate()
+    recordingStopRequestedAtMs = Date.now()
     appState.transcriptionStatus = 'transcribing'
+    startSpeculativeTranscriptCleanup(cleanupCandidate)
     appState.interimTranscript = ''
+  } else if (appState.transcriptionStatus === 'starting') {
+    appState.transcriptionStatus = 'idle'
+    appState.recordingStartedAt = null
   }
   await stopLiveTranscriber()
   const nextState = broadcastState()
@@ -966,6 +1719,8 @@ function registerIpc(): void {
   })
   ipcMain.handle('listening:start', () => setListening(true))
   ipcMain.handle('listening:stop', () => setListening(false))
+  ipcMain.handle('listening:cancel', () => cancelLiveTranscriber())
+  ipcMain.handle('listening:paste-canceled', () => pasteCanceledRecording())
   ipcMain.handle('listening:toggle', () => setListening(!appState.isListening))
   ipcMain.handle('permissions:request-microphone', async () => {
     appState.lastError = null
@@ -981,6 +1736,9 @@ function registerIpc(): void {
   })
   ipcMain.handle('cleanup:update', (_event, payload: TranscriptCleanupUpdatePayload) => {
     return updateTranscriptCleanup(payload)
+  })
+  ipcMain.handle('auth:update-token', (_event, token: string | null) => {
+    return updateAuthToken(token)
   })
   ipcMain.on('listening:capture-error', (_event, message: string) => {
     appState.lastError = message

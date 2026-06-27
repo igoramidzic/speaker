@@ -4,5 +4,8 @@ dist
 release
 .DS_Store
 *.log
+
+# Root/backend env files stay local. Public Vite env files live in env/frontend/.
 .env
 .env.local
+.env*.local

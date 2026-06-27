@@ -8,6 +8,7 @@ export type MicrophoneStatus =
 
 export type TranscriptionStatus =
   | 'idle'
+  | 'starting'
   | 'recording'
   | 'transcribing'
   | 'complete'
@@ -22,6 +23,14 @@ export type TranscriptCleanupStatus =
 
 export type TranscriptCleanupEngine = 'openai'
 
+export type AuthStatus = 'loading' | 'signed-out' | 'authenticated' | 'error'
+
+export interface AuthUser {
+  id: string
+  name: string | null
+  email: string | null
+}
+
 export interface TranscriptHistoryEntry {
   id: string
   rawTranscript: string
@@ -29,12 +38,24 @@ export interface TranscriptHistoryEntry {
   cleanupStatus: TranscriptCleanupStatus
   cleanupEngine: TranscriptCleanupEngine | null
   cleanupError: string | null
+  cleanupModel: string | null
+  cleanupStartedAt: string | null
+  cleanupCompletedAt: string | null
+  cleanupDurationMs: number | null
+  cleanupRequestDurationMs: number | null
+  transcriptionFinalizationDurationMs: number | null
   recordingStartedAt: string | null
   recordingStoppedAt: string | null
+  recordingDurationMs: number
+  recordingSizeBytes: number
+  recordingMimeType: string | null
   createdAt: string
 }
 
 export interface AppStateSnapshot {
+  authStatus: AuthStatus
+  authUser: AuthUser | null
+  authError: string | null
   isListening: boolean
   shortcut: string
   shortcutRegistered: boolean
@@ -57,7 +78,9 @@ export interface AppStateSnapshot {
   transcriptCleanupSource: string | null
   transcriptCleanupEngine: TranscriptCleanupEngine | null
   transcriptCleanupCompletedAt: string | null
+  transcriptCleanupDurationMs: number | null
   cloudCleanupConfigured: boolean
+  canceledRecordingAvailable: boolean
   transcriptHistory: TranscriptHistoryEntry[]
   lastError: string | null
   launchedAt: string
@@ -88,6 +111,7 @@ export interface TranscriptCleanupUpdatePayload {
   sourceTranscript?: string | null
   engine?: TranscriptCleanupEngine | null
   completedAt?: string | null
+  durationMs?: number | null
 }
 
 export interface SpeakeasyBridge {
@@ -95,11 +119,14 @@ export interface SpeakeasyBridge {
   showSettings: () => Promise<AppStateSnapshot>
   startListening: () => Promise<AppStateSnapshot>
   stopListening: () => Promise<AppStateSnapshot>
+  cancelListening: () => Promise<AppStateSnapshot>
+  pasteCanceledRecording: () => Promise<AppStateSnapshot>
   toggleListening: () => Promise<AppStateSnapshot>
   requestMicrophonePermission: () => Promise<AppStateSnapshot>
   updateTranscriptCleanupInstructions: (instructions: string) => Promise<AppStateSnapshot>
   runTranscriptCleanup: () => Promise<AppStateSnapshot>
   updateTranscriptCleanup: (payload: TranscriptCleanupUpdatePayload) => Promise<AppStateSnapshot>
+  updateAuthToken: (token: string | null) => Promise<AppStateSnapshot>
   reportCaptureError: (message: string) => void
   onStateChanged: (callback: (state: AppStateSnapshot) => void) => () => void
 }
