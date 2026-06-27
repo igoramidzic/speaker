@@ -119,3 +119,4 @@ Live transcription is handled by a native helper:
   cleaned transcript, and recorded audio when listening stops.
 
 The helper is bundled as `build/native/SpeechTranscriber.app` during `pnpm build`. For production hardening, persist recordings by ID instead of keeping the latest audio as a data URL in process state.
+# speaker
